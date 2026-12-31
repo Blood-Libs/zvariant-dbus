@@ -1,0 +1,1230 @@
+/// D-Bus Wire Format (Specification v0.27) binary codec:
+/// - Zero-allocation streaming `DbusReader` (`@derive(Copy)`, `@budget(max_heap_allocs: 0)` proven)
+///   supporting Little-Endian (`'l'`) and Big-Endian (`'B'`) with strict zero-padding checks.
+/// - Single-pass `DbusWriter` over `std.bytes.Bytes` with in-place `u32` array-length backpatching.
+/// - Complete D-Bus Message Envelope (`parse_dbus_message_header`, `HeaderFieldIter`,
+///   `decode_dbus_message`, `encode_dbus_message`) with 16-byte header + `a(yv)` fields + 8-byte
+///   aligned body.
+/// - Dynamic signature-guided `decode_dbus_value` / `encode_dbus_value` with full container depth
+///   limits (32 structs, 32 arrays, 64 total).
+namespace zvariant_dbus
+
+/// Maximum D-Bus array payload size in bytes (64 MiB per D-Bus Spec v0.27).
+pub const DBUS_MAX_ARRAY_LEN: u64 = 67_108_864u64
+
+/// Maximum D-Bus message size in bytes (128 MiB per D-Bus Spec v0.27).
+pub const DBUS_MAX_MESSAGE_LEN: u64 = 134_217_728u64
+
+/// D-Bus protocol major version (`1`).
+pub const DBUS_PROTOCOL_VERSION: u8 = 1u8
+
+// D-Bus message flags
+pub const MSG_FLAG_NO_REPLY_EXPECTED: u8 = 0x01u8
+pub const MSG_FLAG_NO_AUTO_START: u8 = 0x02u8
+pub const MSG_FLAG_ALLOW_INTERACTIVE_AUTH: u8 = 0x04u8
+
+// D-Bus header field codes
+pub const HDR_FIELD_PATH: u8 = 1u8
+pub const HDR_FIELD_INTERFACE: u8 = 2u8
+pub const HDR_FIELD_MEMBER: u8 = 3u8
+pub const HDR_FIELD_ERROR_NAME: u8 = 4u8
+pub const HDR_FIELD_REPLY_SERIAL: u8 = 5u8
+pub const HDR_FIELD_DESTINATION: u8 = 6u8
+pub const HDR_FIELD_SENDER: u8 = 7u8
+pub const HDR_FIELD_SIGNATURE: u8 = 8u8
+pub const HDR_FIELD_UNIX_FDS: u8 = 9u8
+
+/// D-Bus message type (`1..=4` in header byte 1).
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    MethodCall
+    MethodReturn
+    Error
+    Signal
+}
+
+@inline(always)
+pub fn MessageType.from_u8(raw: u8) -> MessageType fails { WireError } {
+    match raw {
+        1u8 => .MethodCall,
+        2u8 => .MethodReturn,
+        3u8 => .Error,
+        4u8 => .Signal,
+        _ => fail .InvalidMessageType { raw },
+    }
+}
+
+@inline(always)
+pub fn MessageType.to_u8(t: MessageType) -> u8 {
+    match t {
+        .MethodCall => 1u8,
+        .MethodReturn => 2u8,
+        .Error => 3u8,
+        .Signal => 4u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal endian-aware load/store helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn load_u16_end(buf: [u8], at: u64, endian: Endian) -> u16 {
+    match endian {
+        .Little => std.bytes.load_u16_le(buf, at),
+        .Big => std.bytes.load_u16_be(buf, at),
+    }
+}
+
+@inline(always)
+priv fn load_u32_end(buf: [u8], at: u64, endian: Endian) -> u32 {
+    match endian {
+        .Little => std.bytes.load_u32_le(buf, at),
+        .Big => std.bytes.load_u32_be(buf, at),
+    }
+}
+
+@inline(always)
+priv fn load_u64_end(buf: [u8], at: u64, endian: Endian) -> u64 {
+    match endian {
+        .Little => std.bytes.load_u64_le(buf, at),
+        .Big => std.bytes.load_u64_be(buf, at),
+    }
+}
+
+@inline(always)
+priv fn push_u16_end(mut buf: std.bytes.Bytes, v: u16, endian: Endian) {
+    match endian {
+        .Little => buf.push_u16_le(v),
+        .Big => buf.push_u16_be(v),
+    }
+}
+
+@inline(always)
+priv fn push_u32_end(mut buf: std.bytes.Bytes, v: u32, endian: Endian) {
+    match endian {
+        .Little => buf.push_u32_le(v),
+        .Big => buf.push_u32_be(v),
+    }
+}
+
+@inline(always)
+priv fn push_u64_end(mut buf: std.bytes.Bytes, v: u64, endian: Endian) {
+    match endian {
+        .Little => buf.push_u64_le(v),
+        .Big => buf.push_u64_be(v),
+    }
+}
+
+@inline(always)
+priv fn store_u32_end(mut dst: [u8], at: u64, v: u32, endian: Endian) {
+    match endian {
+        .Little => std.bytes.store_u32_le_slice(mut dst, at, v),
+        .Big => std.bytes.store_u32_be_slice(mut dst, at, v),
+    }
+}
+
+priv fn bytes_to_str(slice: [u8], offset: u64) -> str fails { WireError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    b.into_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset },
+    }
+}
+
+priv fn check_no_interior_nul(buf: [u8], start: u64, len: u64) fails { WireError } {
+    let i: u64 = 0u64
+    while i < len {
+        if buf[start + i] == 0u8 {
+            fail .InteriorNul { offset: start + i }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation DbusReader
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming reader for D-Bus Wire Format (`@derive(Copy)`).
+///
+/// Tracks relative cursor `pos` and absolute message origin `base` so alignment
+/// boundaries are always computed against the start of the D-Bus message even
+/// when reading from subslices.
+@derive(Copy, Eq, Show)
+pub struct DbusReader {
+    pub pos: u64
+    pub base: u64
+    pub endian: Endian
+    pub strict_padding: bool
+}
+
+@inline(always)
+pub fn DbusReader.new(endian: Endian) -> DbusReader {
+    DbusReader { pos: 0u64, base: 0u64, endian, strict_padding: true }
+}
+
+@inline(always)
+pub fn DbusReader.at(endian: Endian, pos: u64, base: u64) -> DbusReader {
+    DbusReader { pos, base, endian, strict_padding: true }
+}
+
+@inline(always)
+pub fn DbusReader.abs_pos(r: DbusReader) -> u64 {
+    r.base + r.pos
+}
+
+/// Advance `r.pos` to the next multiple of `align` (`1`, `2`, `4`, or `8`),
+/// verifying every skipped padding byte is `0x00` when `strict_padding` is enabled.
+@inline(always)
+pub fn DbusReader.align(mut r: DbusReader, buf: [u8], align: u64) fails { WireError } {
+    let pad: u64 = padding_for(r.base + r.pos, align)
+    if pad == 0u64 {
+        return ()
+    }
+    if pad > buf.len() || r.pos > buf.len() - pad {
+        fail .UnexpectedEof { offset: r.pos, needed: pad }
+    }
+    if r.strict_padding {
+        let i: u64 = 0u64
+        while i < pad {
+            let b: u8 = buf[r.pos + i]
+            if b != 0u8 {
+                fail .NonZeroPadding { offset: r.pos + i, byte: b }
+            }
+            i += 1u64
+        }
+    }
+    r.pos += pad
+}
+
+@inline(always)
+priv fn DbusReader.require(r: DbusReader, buf: [u8], needed: u64) fails { WireError } {
+    if needed > buf.len() || r.pos > buf.len() - needed {
+        fail .UnexpectedEof { offset: r.pos, needed }
+    }
+}
+
+@inline(always)
+pub fn DbusReader.read_u8(mut r: DbusReader, buf: [u8]) -> u8 fails { WireError } {
+    r.require(buf, 1u64)?
+    let v: u8 = buf[r.pos]
+    r.pos += 1u64
+    v
+}
+
+/// Read a strict D-Bus boolean (4-byte aligned `u32`, must equal `0` or `1`).
+@inline(always)
+pub fn DbusReader.read_bool(mut r: DbusReader, buf: [u8]) -> bool fails { WireError } {
+    r.align(buf, 4u64)?
+    r.require(buf, 4u64)?
+    let raw: u32 = load_u32_end(buf, r.pos, r.endian)
+    if raw == 0u32 {
+        r.pos += 4u64
+        false
+    } else if raw == 1u32 {
+        r.pos += 4u64
+        true
+    } else {
+        fail .InvalidBool { offset: r.pos, raw }
+    }
+}
+
+@inline(always)
+pub fn DbusReader.read_u16(mut r: DbusReader, buf: [u8]) -> u16 fails { WireError } {
+    r.align(buf, 2u64)?
+    r.require(buf, 2u64)?
+    let v: u16 = load_u16_end(buf, r.pos, r.endian)
+    r.pos += 2u64
+    v
+}
+
+@inline(always)
+pub fn DbusReader.read_i16(mut r: DbusReader, buf: [u8]) -> i16 fails { WireError } {
+    r.read_u16(buf)?.to_i16()
+}
+
+@inline(always)
+pub fn DbusReader.read_u32(mut r: DbusReader, buf: [u8]) -> u32 fails { WireError } {
+    r.align(buf, 4u64)?
+    r.require(buf, 4u64)?
+    let v: u32 = load_u32_end(buf, r.pos, r.endian)
+    r.pos += 4u64
+    v
+}
+
+@inline(always)
+pub fn DbusReader.read_i32(mut r: DbusReader, buf: [u8]) -> i32 fails { WireError } {
+    r.read_u32(buf)?.to_i32()
+}
+
+@inline(always)
+pub fn DbusReader.read_fd(mut r: DbusReader, buf: [u8]) -> u32 fails { WireError } {
+    r.read_u32(buf)?
+}
+
+@inline(always)
+pub fn DbusReader.read_u64(mut r: DbusReader, buf: [u8]) -> u64 fails { WireError } {
+    r.align(buf, 8u64)?
+    r.require(buf, 8u64)?
+    let v: u64 = load_u64_end(buf, r.pos, r.endian)
+    r.pos += 8u64
+    v
+}
+
+@inline(always)
+pub fn DbusReader.read_i64(mut r: DbusReader, buf: [u8]) -> i64 fails { WireError } {
+    r.read_u64(buf)?.to_i64()
+}
+
+@inline(always)
+pub fn DbusReader.read_f64_bits(mut r: DbusReader, buf: [u8]) -> u64 fails { WireError } {
+    r.read_u64(buf)?
+}
+
+@inline(always)
+pub fn DbusReader.read_f64(mut r: DbusReader, buf: [u8]) -> f64 fails { WireError } {
+    std.f64.from_bits(r.read_u64(buf)?)
+}
+
+/// Zero-allocation read of a D-Bus string (`s`): 4-byte aligned `u32` length,
+/// valid UTF-8 without interior NUL bytes, followed by terminating `0x00`.
+pub fn DbusReader.read_str_span(mut r: DbusReader, buf: [u8]) -> ByteSpan fails { WireError } {
+    let slen: u64 = r.read_u32(buf)?.to_u64()
+    if slen > DBUS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: slen, max_len: DBUS_MAX_MESSAGE_LEN }
+    }
+    let need: u64 = slen + 1u64
+    r.require(buf, need)?
+    let start: u64 = r.pos
+    check_no_interior_nul(buf, start, slen)?
+    if buf[start + slen] != 0u8 {
+        fail .MissingNul { offset: start + slen }
+    }
+    std.bytes.validate_utf8(buf[start..start + slen]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: start },
+    }
+    r.pos = start + need
+    ByteSpan { start, len: slen }
+}
+
+/// Owned read of a D-Bus string (`s`).
+pub fn DbusReader.read_str(mut r: DbusReader, buf: [u8]) -> str fails { WireError } {
+    let sp: ByteSpan = r.read_str_span(buf)?
+    bytes_to_str(sp.slice(buf), sp.start)?
+}
+
+/// Zero-allocation read of a D-Bus Object Path (`o`) with strict path validation.
+pub fn DbusReader.read_object_path_span(mut r: DbusReader, buf: [u8]) -> ByteSpan fails { WireError } {
+    let sp: ByteSpan = r.read_str_span(buf)?
+    validate_object_path(sp.slice(buf))?
+    sp
+}
+
+/// Owned read of a D-Bus Object Path (`o`).
+pub fn DbusReader.read_object_path(mut r: DbusReader, buf: [u8]) -> str fails { WireError } {
+    let sp: ByteSpan = r.read_object_path_span(buf)?
+    bytes_to_str(sp.slice(buf), sp.start)?
+}
+
+/// Zero-allocation read of a D-Bus Signature (`g`): 1-byte length + valid D-Bus
+/// signature bytes (0..=255, no interior NUL) + terminating `0x00`.
+pub fn DbusReader.read_signature_span(mut r: DbusReader, buf: [u8]) -> ByteSpan fails { WireError } {
+    let slen: u64 = r.read_u8(buf)?.to_u64()
+    let need: u64 = slen + 1u64
+    r.require(buf, need)?
+    let start: u64 = r.pos
+    check_no_interior_nul(buf, start, slen)?
+    if buf[start + slen] != 0u8 {
+        fail .MissingNul { offset: start + slen }
+    }
+    validate_dbus_signature(buf[start..start + slen])?
+    r.pos = start + need
+    ByteSpan { start, len: slen }
+}
+
+/// Owned read of a D-Bus Signature (`g`).
+pub fn DbusReader.read_signature(mut r: DbusReader, buf: [u8]) -> str fails { WireError } {
+    let sp: ByteSpan = r.read_signature_span(buf)?
+    bytes_to_str(sp.slice(buf), sp.start)?
+}
+
+/// Zero-allocation read of a D-Bus Variant's inner type signature (must be strictly
+/// ONE complete D-Bus type). After this call, `r.pos` sits immediately before the
+/// variant's inner value (which will align itself on read).
+pub fn DbusReader.read_variant_sig_span(mut r: DbusReader, buf: [u8]) -> ByteSpan fails { WireError } {
+    let sp: ByteSpan = r.read_signature_span(buf)?
+    validate_single_complete_type(sp.slice(buf), .DBus)?
+    sp
+}
+
+/// Begin reading a D-Bus struct (`(...)`): aligns `r.pos` to 8 bytes.
+@inline(always)
+pub fn DbusReader.begin_struct(mut r: DbusReader, buf: [u8]) fails { WireError } {
+    r.align(buf, 8u64)?
+}
+
+/// Begin reading a D-Bus dict entry (`{KV}`): aligns `r.pos` to 8 bytes.
+@inline(always)
+pub fn DbusReader.begin_dict_entry(mut r: DbusReader, buf: [u8]) fails { WireError } {
+    r.align(buf, 8u64)?
+}
+
+/// Read a D-Bus array header (`u32` byte length `<= 64 MiB`), then align to
+/// `elem_align` **even when the array is empty** per D-Bus Specification v0.27.
+///
+/// Returns the element payload `ByteSpan { start: r.pos, len: byte_len }`;
+/// `r.pos` is left at `span.start` for streaming element iteration.
+@inline(always)
+pub fn DbusReader.read_array_bounds(mut r: DbusReader, buf: [u8], elem_align: u64) -> ByteSpan fails { WireError } {
+    let byte_len: u64 = r.read_u32(buf)?.to_u64()
+    if byte_len > DBUS_MAX_ARRAY_LEN {
+        fail .ArrayTooLarge { len: byte_len, max_len: DBUS_MAX_ARRAY_LEN }
+    }
+    r.align(buf, elem_align)?
+    r.require(buf, byte_len)?
+    ByteSpan { start: r.pos, len: byte_len }
+}
+
+/// Fast zero-allocation read of a D-Bus byte array (`ay`), advancing `r.pos`
+/// across all bytes and returning its `ByteSpan`.
+@inline(always)
+pub fn DbusReader.read_bytes_span(mut r: DbusReader, buf: [u8]) -> ByteSpan fails { WireError } {
+    let sp: ByteSpan = r.read_array_bounds(buf, 1u64)?
+    r.pos = sp.end()
+    sp
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass DbusWriter over `std.bytes.Bytes`
+// ---------------------------------------------------------------------------
+
+/// Handle returned by `DbusWriter.begin_array` for single-pass `u32` byte-length backpatching.
+@derive(Copy, Eq, Show)
+pub struct ArrayPatch {
+    pub len_pos: u64
+    pub data_start: u64
+}
+
+/// Single-pass D-Bus Wire Format writer backed by `std.bytes.Bytes`.
+pub struct DbusWriter {
+    priv buf: std.bytes.Bytes
+    pub endian: Endian
+    pub base: u64
+}
+
+pub fn DbusWriter.new(endian: Endian) -> DbusWriter {
+    DbusWriter.with_capacity(endian, 128u64)
+}
+
+pub fn DbusWriter.with_capacity(endian: Endian, cap: u64) -> DbusWriter {
+    DbusWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        endian,
+        base: 0u64,
+    }
+}
+
+@inline(always)
+pub fn DbusWriter.len(w: DbusWriter) -> u64 {
+    w.buf.len()
+}
+
+@inline(always)
+pub fn DbusWriter.as_bytes(w: DbusWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+pub fn DbusWriter.into_vec(move w: DbusWriter) -> Vec<u8> {
+    match move w {
+        DbusWriter { buf, .. } => buf.into_vec(),
+    }
+}
+
+@inline(always)
+pub fn DbusWriter.pad(mut w: DbusWriter, align: u64) {
+    let p: u64 = padding_for(w.base + w.buf.len(), align)
+    let i: u64 = 0u64
+    while i < p {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn DbusWriter.write_u8(mut w: DbusWriter, v: u8) {
+    w.buf.push_byte(v)
+}
+
+@inline(always)
+pub fn DbusWriter.write_bool(mut w: DbusWriter, v: bool) {
+    w.pad(4u64)
+    push_u32_end(mut w.buf, if v { 1u32 } else { 0u32 }, w.endian)
+}
+
+@inline(always)
+pub fn DbusWriter.write_u16(mut w: DbusWriter, v: u16) {
+    w.pad(2u64)
+    push_u16_end(mut w.buf, v, w.endian)
+}
+
+@inline(always)
+pub fn DbusWriter.write_i16(mut w: DbusWriter, v: i16) {
+    w.write_u16(v.to_u16())
+}
+
+@inline(always)
+pub fn DbusWriter.write_u32(mut w: DbusWriter, v: u32) {
+    w.pad(4u64)
+    push_u32_end(mut w.buf, v, w.endian)
+}
+
+@inline(always)
+pub fn DbusWriter.write_i32(mut w: DbusWriter, v: i32) {
+    w.write_u32(v.to_u32())
+}
+
+@inline(always)
+pub fn DbusWriter.write_fd(mut w: DbusWriter, fd_index: u32) {
+    w.write_u32(fd_index)
+}
+
+@inline(always)
+pub fn DbusWriter.write_u64(mut w: DbusWriter, v: u64) {
+    w.pad(8u64)
+    push_u64_end(mut w.buf, v, w.endian)
+}
+
+@inline(always)
+pub fn DbusWriter.write_i64(mut w: DbusWriter, v: i64) {
+    w.write_u64(v.to_u64())
+}
+
+@inline(always)
+pub fn DbusWriter.write_f64_bits(mut w: DbusWriter, bits: u64) {
+    w.write_u64(bits)
+}
+
+@inline(always)
+pub fn DbusWriter.write_f64(mut w: DbusWriter, v: f64) {
+    w.write_u64(v.to_bits())
+}
+
+pub fn DbusWriter.write_str_bytes(mut w: DbusWriter, s: [u8]) fails { WireError } {
+    if s.len() > DBUS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: s.len(), max_len: DBUS_MAX_MESSAGE_LEN }
+    }
+    check_no_interior_nul(s, 0u64, s.len())?
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: 0u64 },
+    }
+    w.pad(4u64)
+    push_u32_end(mut w.buf, s.len().to_u32(), w.endian)
+    w.buf.push_bytes(s)
+    w.buf.push_byte(0u8)
+}
+
+pub fn DbusWriter.write_str(mut w: DbusWriter, s: str) fails { WireError } {
+    w.write_str_bytes(s)?
+}
+
+pub fn DbusWriter.write_object_path(mut w: DbusWriter, path: [u8]) fails { WireError } {
+    validate_object_path(path)?
+    w.write_str_bytes(path)?
+}
+
+pub fn DbusWriter.write_signature(mut w: DbusWriter, sig: [u8]) fails { WireError } {
+    validate_dbus_signature(sig)?
+    w.buf.push_byte(sig.len().to_u8())
+    w.buf.push_bytes(sig)
+    w.buf.push_byte(0u8)
+}
+
+pub fn DbusWriter.write_variant_sig(mut w: DbusWriter, sig: [u8]) fails { WireError } {
+    validate_single_complete_type(sig, .DBus)?
+    w.buf.push_byte(sig.len().to_u8())
+    w.buf.push_bytes(sig)
+    w.buf.push_byte(0u8)
+}
+
+@inline(always)
+pub fn DbusWriter.begin_struct(mut w: DbusWriter) {
+    w.pad(8u64)
+}
+
+@inline(always)
+pub fn DbusWriter.begin_dict_entry(mut w: DbusWriter) {
+    w.pad(8u64)
+}
+
+/// Begin writing a D-Bus array (`aT` or `a{KV}`): aligns to 4, writes placeholder
+/// `u32` byte length, then aligns to `elem_align` (even for empty arrays).
+pub fn DbusWriter.begin_array(mut w: DbusWriter, elem_align: u64) -> ArrayPatch {
+    w.pad(4u64)
+    let len_pos: u64 = w.buf.len()
+    push_u32_end(mut w.buf, 0u32, w.endian)
+    w.pad(elem_align)
+    ArrayPatch { len_pos, data_start: w.buf.len() }
+}
+
+/// Finalize a D-Bus array by backpatching its `u32` byte length in-place.
+pub fn DbusWriter.end_array(mut w: DbusWriter, patch: ArrayPatch) fails { WireError } {
+    let byte_len: u64 = w.buf.len() - patch.data_start
+    if byte_len > DBUS_MAX_ARRAY_LEN {
+        fail .ArrayTooLarge { len: byte_len, max_len: DBUS_MAX_ARRAY_LEN }
+    }
+    let dst: [u8] = w.buf.slice_mut(patch.len_pos, patch.len_pos + 4u64)
+    store_u32_end(mut dst, 0u64, byte_len.to_u32(), w.endian)
+}
+
+/// Write a byte array (`ay`) directly.
+pub fn DbusWriter.write_bytes(mut w: DbusWriter, bytes: [u8]) fails { WireError } {
+    if bytes.len() > DBUS_MAX_ARRAY_LEN {
+        fail .ArrayTooLarge { len: bytes.len(), max_len: DBUS_MAX_ARRAY_LEN }
+    }
+    w.pad(4u64)
+    push_u32_end(mut w.buf, bytes.len().to_u32(), w.endian)
+    w.buf.push_bytes(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Generic Signature-Guided Dynamic Value Codec (D-Bus)
+// ---------------------------------------------------------------------------
+
+priv fn decode_dbus_value_span(
+    mut r: DbusReader,
+    buf: [u8],
+    sig: [u8],
+    span: ByteSpan,
+    depth: DepthState,
+) -> Value fails { WireError } {
+    if span.len == 0u64 {
+        fail .EmptySignature
+    }
+    let b: u8 = sig[span.start]
+    match b {
+        121u8 => .U8(r.read_u8(buf)?),
+        98u8 => .Bool(r.read_bool(buf)?),
+        110u8 => .I16(r.read_i16(buf)?),
+        113u8 => .U16(r.read_u16(buf)?),
+        105u8 => .I32(r.read_i32(buf)?),
+        117u8 => .U32(r.read_u32(buf)?),
+        120u8 => .I64(r.read_i64(buf)?),
+        116u8 => .U64(r.read_u64(buf)?),
+        100u8 => .F64Bits(r.read_f64_bits(buf)?),
+        104u8 => .UnixFd(r.read_fd(buf)?),
+        115u8 => .Str(r.read_str(buf)?),
+        111u8 => .ObjectPath(r.read_object_path(buf)?),
+        103u8 => .Signature(r.read_signature(buf)?),
+        118u8 => {
+            let nd: DepthState = depth.inc_container()?
+            let vsig_sp: ByteSpan = r.read_variant_sig_span(buf)?
+            let vsig_str: str = bytes_to_str(vsig_sp.slice(buf), vsig_sp.start)?
+            let inner: Value = decode_dbus_value_span(mut r, buf, buf, vsig_sp, nd)?
+            .Variant { sig: move vsig_str, value: Box.new(move inner) }
+        },
+        97u8 => {
+            let nd: DepthState = depth.inc_array()?
+            if span.len >= 4u64 && sig[span.start + 1u64] == SIG_DICT_OPEN {
+                let (kspan, vspan): (ByteSpan, ByteSpan) = dict_kv_spans(sig, span)?
+                let bounds: ByteSpan = r.read_array_bounds(buf, 8u64)?
+                let end_pos: u64 = bounds.end()
+                let entries: Vec<DictEntry> = []
+                while r.pos < end_pos {
+                    r.begin_dict_entry(buf)?
+                    let k: Value = decode_dbus_value_span(mut r, buf, sig, kspan, nd)?
+                    let v: Value = decode_dbus_value_span(mut r, buf, sig, vspan, nd)?
+                    entries.push(DictEntry { key: move k, value: move v })
+                }
+                if r.pos != end_pos {
+                    fail .LengthMismatch { expected: end_pos, got: r.pos }
+                }
+                let ks: str = bytes_to_str(kspan.slice(sig), kspan.start)?
+                let vs: str = bytes_to_str(vspan.slice(sig), vspan.start)?
+                .Dict { key_sig: move ks, val_sig: move vs, entries: move entries }
+            } else {
+                let espan: ByteSpan = ByteSpan { start: span.start + 1u64, len: span.len - 1u64 }
+                let ealign: u64 = alignment_of_span(sig, espan, .DBus)?
+                let bounds: ByteSpan = r.read_array_bounds(buf, ealign)?
+                let end_pos: u64 = bounds.end()
+                let items: Vec<Value> = []
+                while r.pos < end_pos {
+                    let elem: Value = decode_dbus_value_span(mut r, buf, sig, espan, nd)?
+                    items.push(move elem)
+                }
+                if r.pos != end_pos {
+                    fail .LengthMismatch { expected: end_pos, got: r.pos }
+                }
+                let es: str = bytes_to_str(espan.slice(sig), espan.start)?
+                .Array { elem_sig: move es, items: move items }
+            }
+        },
+        40u8 => {
+            let nd: DepthState = depth.inc_struct()?
+            r.begin_struct(buf)?
+            let inner: ByteSpan = struct_fields_span(sig, span)?
+            let cur: SigCursor = SigCursor.from_span(inner)
+            let fields: Vec<Value> = []
+            loop {
+                let .Some(fspan) = cur.next_complete_type(sig, .DBus)? else { break }
+                let fv: Value = decode_dbus_value_span(mut r, buf, sig, fspan, nd)?
+                fields.push(move fv)
+            }
+            .Struct(move fields)
+        },
+        109u8 => fail .MaybeNotAllowedInDbus { offset: span.start },
+        _ => fail .InvalidSignature { offset: span.start },
+    }
+}
+
+/// Decode a single complete D-Bus `Value` guided by `sig` from `buf` via `r`.
+pub fn decode_dbus_value(mut r: DbusReader, buf: [u8], sig: [u8]) -> Value fails { WireError } {
+    validate_single_complete_type(sig, .DBus)?
+    decode_dbus_value_span(mut r, buf, sig, ByteSpan.new(0u64, sig.len()), DepthState.zero())?
+}
+
+priv fn encode_dbus_value_depth(mut w: DbusWriter, val: Value, depth: DepthState) fails { WireError } {
+    match val {
+        .U8(v) => w.write_u8(v),
+        .Bool(v) => w.write_bool(v),
+        .I16(v) => w.write_i16(v),
+        .U16(v) => w.write_u16(v),
+        .I32(v) => w.write_i32(v),
+        .U32(v) => w.write_u32(v),
+        .I64(v) => w.write_i64(v),
+        .U64(v) => w.write_u64(v),
+        .F64Bits(bits) => w.write_f64_bits(bits),
+        .UnixFd(fd) => w.write_fd(fd),
+        .Str(s) => w.write_str(s)?,
+        .ObjectPath(o) => w.write_object_path(o)?,
+        .Signature(g) => w.write_signature(g)?,
+        .Variant { sig, value } => {
+            let nd: DepthState = depth.inc_container()?
+            w.write_variant_sig(sig)?
+            encode_dbus_value_depth(mut w, value.view(), nd)?
+        },
+        .Array { elem_sig, items } => {
+            let nd: DepthState = depth.inc_array()?
+            let ealign: u64 = alignment(elem_sig, .DBus)?
+            let patch: ArrayPatch = w.begin_array(ealign)
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_dbus_value_depth(mut w, items[i], nd)?
+                i += 1u64
+            }
+            w.end_array(patch)?
+        },
+        .Struct(fields) => {
+            if fields.len() == 0u64 {
+                fail .EmptyStruct { offset: 0u64 }
+            }
+            let nd: DepthState = depth.inc_struct()?
+            w.begin_struct()
+            let i: u64 = 0u64
+            while i < fields.len() {
+                encode_dbus_value_depth(mut w, fields[i], nd)?
+                i += 1u64
+            }
+        },
+        .Dict { key_sig, val_sig, entries } => {
+            if key_sig.len() != 1u64 || !is_basic_type(key_sig.byte(0u64)) {
+                fail .InvalidDictKey { byte: if key_sig.len() > 0u64 { key_sig.byte(0u64) } else { 0u8 } }
+            }
+            validate_single_complete_type(val_sig, .DBus)?
+            let nd: DepthState = depth.inc_array()?
+            let patch: ArrayPatch = w.begin_array(8u64)
+            let i: u64 = 0u64
+            while i < entries.len() {
+                w.begin_dict_entry()
+                encode_dbus_value_depth(mut w, entries[i].key, nd)?
+                encode_dbus_value_depth(mut w, entries[i].value, nd)?
+                i += 1u64
+            }
+            w.end_array(patch)?
+        },
+        .Maybe { .. } => fail .MaybeNotAllowedInDbus { offset: 0u64 },
+    }
+}
+
+/// Encode a dynamic `Value` into `w` in D-Bus Wire Format.
+pub fn encode_dbus_value(mut w: DbusWriter, val: Value) fails { WireError } {
+    encode_dbus_value_depth(mut w, val, DepthState.zero())?
+}
+
+/// Convenience: encode a single D-Bus `Value` into a new `Vec<u8>`.
+pub fn to_dbus_bytes(val: Value, endian: Endian) -> Vec<u8> fails { WireError } {
+    let w: DbusWriter = DbusWriter.new(endian)
+    encode_dbus_value(mut w, val)?
+    w.into_vec()
+}
+
+/// Convenience: decode a single D-Bus `Value` from a complete byte slice,
+/// verifying zero unconsumed trailing bytes.
+pub fn from_dbus_bytes(buf: [u8], sig: [u8], endian: Endian) -> Value fails { WireError } {
+    let r: DbusReader = DbusReader.new(endian)
+    let v: Value = decode_dbus_value(mut r, buf, sig)?
+    if r.pos != buf.len() {
+        fail .TrailingBytes { remaining: buf.len() - r.pos }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Complete D-Bus Message Envelope (16B Header + a(yv) Fields + 8B Aligned Body)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation parsed D-Bus message envelope header (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct DbusMessageHeader {
+    pub endian: Endian
+    pub msg_type: MessageType
+    pub flags: u8
+    pub version: u8
+    pub body_len: u32
+    pub serial: u32
+    /// Wire span of the `a(yv)` header fields payload (starting at byte 16).
+    pub fields_span: ByteSpan
+    /// Wire span of the 8-byte aligned message body.
+    pub body_span: ByteSpan
+}
+
+/// Zero-allocation view of a single D-Bus header field from `a(yv)`.
+@derive(Copy, Eq, Show)
+pub enum HeaderFieldView {
+    Path(ByteSpan)
+    Interface(ByteSpan)
+    Member(ByteSpan)
+    ErrorName(ByteSpan)
+    ReplySerial(u32)
+    Destination(ByteSpan)
+    Sender(ByteSpan)
+    Signature(ByteSpan)
+    UnixFds(u32)
+    Unknown { pub code: u8, pub sig_span: ByteSpan }
+}
+
+/// Zero-allocation iterator over the `a(yv)` header fields of a D-Bus message.
+@derive(Copy, Eq, Show)
+pub struct HeaderFieldIter {
+    pub reader: DbusReader
+    pub end: u64
+}
+
+@inline(always)
+pub fn DbusMessageHeader.fields(h: DbusMessageHeader) -> HeaderFieldIter {
+    HeaderFieldIter {
+        reader: DbusReader.at(h.endian, h.fields_span.start, 0u64),
+        end: h.fields_span.end(),
+    }
+}
+
+/// Zero-allocation skip over an arbitrary D-Bus value given its validated single-type span.
+priv fn skip_dbus_value_span(
+    mut r: DbusReader,
+    buf: [u8],
+    sig: [u8],
+    span: ByteSpan,
+    depth: DepthState,
+) fails { WireError } {
+    if span.len == 0u64 {
+        fail .EmptySignature
+    }
+    let b: u8 = sig[span.start]
+    match b {
+        121u8 => { let _ = r.read_u8(buf)? },
+        98u8 => { let _ = r.read_bool(buf)? },
+        110u8 | 113u8 => { let _ = r.read_u16(buf)? },
+        105u8 | 117u8 | 104u8 => { let _ = r.read_u32(buf)? },
+        120u8 | 116u8 | 100u8 => { let _ = r.read_u64(buf)? },
+        115u8 => { let _ = r.read_str_span(buf)? },
+        111u8 => { let _ = r.read_object_path_span(buf)? },
+        103u8 => { let _ = r.read_signature_span(buf)? },
+        118u8 => {
+            let nd: DepthState = depth.inc_container()?
+            let vs: ByteSpan = r.read_variant_sig_span(buf)?
+            skip_dbus_value_span(mut r, buf, buf, vs, nd)?
+        },
+        97u8 => {
+            let nd: DepthState = depth.inc_array()?
+            if span.len >= 4u64 && sig[span.start + 1u64] == SIG_DICT_OPEN {
+                let (ks, vs): (ByteSpan, ByteSpan) = dict_kv_spans(sig, span)?
+                let bounds: ByteSpan = r.read_array_bounds(buf, 8u64)?
+                let end_pos: u64 = bounds.end()
+                while r.pos < end_pos {
+                    r.begin_dict_entry(buf)?
+                    skip_dbus_value_span(mut r, buf, sig, ks, nd)?
+                    skip_dbus_value_span(mut r, buf, sig, vs, nd)?
+                }
+                if r.pos != end_pos {
+                    fail .LengthMismatch { expected: end_pos, got: r.pos }
+                }
+            } else {
+                let es: ByteSpan = ByteSpan { start: span.start + 1u64, len: span.len - 1u64 }
+                let ea: u64 = alignment_of_span(sig, es, .DBus)?
+                let bounds: ByteSpan = r.read_array_bounds(buf, ea)?
+                let end_pos: u64 = bounds.end()
+                while r.pos < end_pos {
+                    skip_dbus_value_span(mut r, buf, sig, es, nd)?
+                }
+                if r.pos != end_pos {
+                    fail .LengthMismatch { expected: end_pos, got: r.pos }
+                }
+            }
+        },
+        40u8 => {
+            let nd: DepthState = depth.inc_struct()?
+            r.begin_struct(buf)?
+            let inner: ByteSpan = struct_fields_span(sig, span)?
+            let cur: SigCursor = SigCursor.from_span(inner)
+            loop {
+                let .Some(fspan) = cur.next_complete_type(sig, .DBus)? else { break }
+                skip_dbus_value_span(mut r, buf, sig, fspan, nd)?
+            }
+        },
+        109u8 => fail .MaybeNotAllowedInDbus { offset: span.start },
+        _ => fail .InvalidSignature { offset: span.start },
+    }
+}
+
+/// Advance the zero-allocation header field iterator and validate the next `(yv)` entry.
+pub fn HeaderFieldIter.next(mut it: HeaderFieldIter, buf: [u8]) -> Option<HeaderFieldView> fails { WireError } {
+    if it.reader.pos >= it.end {
+        if it.reader.pos != it.end {
+            fail .LengthMismatch { expected: it.end, got: it.reader.pos }
+        }
+        return .None
+    }
+    it.reader.begin_struct(buf)?
+    let code: u8 = it.reader.read_u8(buf)?
+    if code == 0u8 {
+        fail .InvalidHeaderField { code: 0u8 }
+    }
+    let vsig: ByteSpan = it.reader.read_variant_sig_span(buf)?
+    let field: HeaderFieldView = match code {
+        1u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_OBJECT_PATH {
+                fail .InvalidHeaderField { code }
+            }
+            .Path(it.reader.read_object_path_span(buf)?)
+        },
+        2u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_STRING {
+                fail .InvalidHeaderField { code }
+            }
+            let sp: ByteSpan = it.reader.read_str_span(buf)?
+            validate_interface_name(sp.slice(buf))?
+            .Interface(sp)
+        },
+        3u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_STRING {
+                fail .InvalidHeaderField { code }
+            }
+            let sp: ByteSpan = it.reader.read_str_span(buf)?
+            validate_member_name(sp.slice(buf))?
+            .Member(sp)
+        },
+        4u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_STRING {
+                fail .InvalidHeaderField { code }
+            }
+            let sp: ByteSpan = it.reader.read_str_span(buf)?
+            validate_error_name(sp.slice(buf))?
+            .ErrorName(sp)
+        },
+        5u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_UINT32 {
+                fail .InvalidHeaderField { code }
+            }
+            let rs: u32 = it.reader.read_u32(buf)?
+            if rs == 0u32 {
+                fail .InvalidHeaderField { code }
+            }
+            .ReplySerial(rs)
+        },
+        6u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_STRING {
+                fail .InvalidHeaderField { code }
+            }
+            let sp: ByteSpan = it.reader.read_str_span(buf)?
+            validate_bus_name(sp.slice(buf))?
+            .Destination(sp)
+        },
+        7u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_STRING {
+                fail .InvalidHeaderField { code }
+            }
+            let sp: ByteSpan = it.reader.read_str_span(buf)?
+            validate_bus_name(sp.slice(buf))?
+            .Sender(sp)
+        },
+        8u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_SIGNATURE {
+                fail .InvalidHeaderField { code }
+            }
+            .Signature(it.reader.read_signature_span(buf)?)
+        },
+        9u8 => {
+            if vsig.len != 1u64 || buf[vsig.start] != SIG_UINT32 {
+                fail .InvalidHeaderField { code }
+            }
+            .UnixFds(it.reader.read_u32(buf)?)
+        },
+        _ => {
+            skip_dbus_value_span(mut it.reader, buf, buf, vsig, DepthState.zero())?
+            .Unknown { code, sig_span: vsig }
+        },
+    }
+    if it.reader.pos > it.end {
+        fail .LengthMismatch { expected: it.end, got: it.reader.pos }
+    }
+    .Some(field)
+}
+
+/// Zero-allocation parse and full structural validation of a D-Bus Message Envelope
+/// (16-byte fixed header + `a(yv)` header fields + 8-byte header padding + body bounds).
+pub fn parse_dbus_message_header(buf: [u8]) -> DbusMessageHeader fails { WireError } {
+    if buf.len() < 16u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 16u64 }
+    }
+    if buf.len() > DBUS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: buf.len(), max_len: DBUS_MAX_MESSAGE_LEN }
+    }
+    let endian: Endian = Endian.from_wire_byte(buf[0u64])?
+    let msg_type: MessageType = MessageType.from_u8(buf[1u64])?
+    let flags: u8 = buf[2u64]
+    let version: u8 = buf[3u64]
+    if version != DBUS_PROTOCOL_VERSION {
+        fail .UnsupportedProtocolVersion { version }
+    }
+    let body_len: u32 = load_u32_end(buf, 4u64, endian)
+    let serial: u32 = load_u32_end(buf, 8u64, endian)
+    if serial == 0u32 {
+        fail .InvalidSerial
+    }
+
+    let r: DbusReader = DbusReader.at(endian, 12u64, 0u64)
+    let fields_span: ByteSpan = r.read_array_bounds(buf, 8u64)?
+    // Validate all header fields in-place with zero allocations
+    let fit: HeaderFieldIter = HeaderFieldIter { reader: r, end: fields_span.end() }
+    loop {
+        let .Some(_) = fit.next(buf)? else { break }
+    }
+
+    // Pad header end to 8-byte boundary (always required by D-Bus Spec v0.27)
+    let r_end: DbusReader = DbusReader.at(endian, fields_span.end(), 0u64)
+    r_end.align(buf, 8u64)?
+    let body_start: u64 = r_end.pos
+    let blen: u64 = body_len.to_u64()
+    if blen > DBUS_MAX_MESSAGE_LEN || body_start + blen > DBUS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: body_start + blen, max_len: DBUS_MAX_MESSAGE_LEN }
+    }
+    if body_start + blen > buf.len() {
+        fail .UnexpectedEof { offset: body_start, needed: blen }
+    }
+
+    DbusMessageHeader {
+        endian,
+        msg_type,
+        flags,
+        version,
+        body_len,
+        serial,
+        fields_span,
+        body_span: ByteSpan { start: body_start, len: blen },
+    }
+}
+
+/// Owned representation of a D-Bus header field.
+@derive(Eq, Show)
+pub enum HeaderField {
+    Path(str)
+    Interface(str)
+    Member(str)
+    ErrorName(str)
+    ReplySerial(u32)
+    Destination(str)
+    Sender(str)
+    Signature(str)
+    UnixFds(u32)
+}
+
+/// Owned complete D-Bus message (header metadata, header fields, and decoded body values).
+@derive(Eq, Show)
+pub struct DbusMessage {
+    pub endian: Endian
+    pub msg_type: MessageType
+    pub flags: u8
+    pub serial: u32
+    pub fields: Vec<HeaderField>
+    pub body: Vec<Value>
+}
+
+/// Decode a complete D-Bus message (envelope + header fields + body values).
+pub fn decode_dbus_message(buf: [u8]) -> DbusMessage fails { WireError } {
+    let hdr: DbusMessageHeader = parse_dbus_message_header(buf)?
+    if hdr.body_span.end() != buf.len() {
+        fail .TrailingBytes { remaining: buf.len() - hdr.body_span.end() }
+    }
+    let fields: Vec<HeaderField> = []
+    let body_sig_span: Option<ByteSpan> = .None
+    let fit: HeaderFieldIter = hdr.fields()
+    loop {
+        let .Some(fv) = fit.next(buf)? else { break }
+        match fv {
+            .Path(sp) => fields.push(.Path(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .Interface(sp) => fields.push(.Interface(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .Member(sp) => fields.push(.Member(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .ErrorName(sp) => fields.push(.ErrorName(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .ReplySerial(rs) => fields.push(.ReplySerial(rs)),
+            .Destination(sp) => fields.push(.Destination(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .Sender(sp) => fields.push(.Sender(bytes_to_str(sp.slice(buf), sp.start)?)),
+            .Signature(sp) => {
+                body_sig_span = .Some(sp)
+                fields.push(.Signature(bytes_to_str(sp.slice(buf), sp.start)?))
+            },
+            .UnixFds(n) => fields.push(.UnixFds(n)),
+            .Unknown { .. } => {},
+        }
+    }
+
+    let body: Vec<Value> = []
+    match body_sig_span {
+        .Some(sig_sp) => {
+            if sig_sp.len > 0u64 {
+                let br: DbusReader = DbusReader.at(hdr.endian, hdr.body_span.start, 0u64)
+                let cur: SigCursor = SigCursor.from_span(sig_sp)
+                loop {
+                    let .Some(tspan) = cur.next_complete_type(buf, .DBus)? else { break }
+                    let val: Value = decode_dbus_value_span(mut br, buf, buf, tspan, DepthState.zero())?
+                    body.push(move val)
+                }
+                if br.pos != hdr.body_span.end() {
+                    fail .LengthMismatch { expected: hdr.body_span.end(), got: br.pos }
+                }
+            } else if hdr.body_len != 0u32 {
+                fail .LengthMismatch { expected: 0u64, got: hdr.body_len.to_u64() }
+            }
+        },
+        .None => {
+            if hdr.body_len != 0u32 {
+                fail .LengthMismatch { expected: 0u64, got: hdr.body_len.to_u64() }
+            }
+        },
+    }
+
+    DbusMessage {
+        endian: hdr.endian,
+        msg_type: hdr.msg_type,
+        flags: hdr.flags,
+        serial: hdr.serial,
+        fields: move fields,
+        body: move body,
+    }
+}
+
+/// Encode a complete D-Bus message (16-byte header + `a(yv)` fields + 8-byte aligned body).
+/// Automatically computes `body_len` and preserves or injects the `Signature` header field
+/// when `msg.body` is non-empty.
+pub fn encode_dbus_message(msg: DbusMessage) -> Vec<u8> fails { WireError } {
+    if msg.serial == 0u32 {
+        fail .InvalidSerial
+    }
+    // Pre-encode body starting at an 8-byte aligned origin (0)
+    let bw: DbusWriter = DbusWriter.new(msg.endian)
+    let body_sig_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    let bi: u64 = 0u64
+    while bi < msg.body.len() {
+        let s: str = msg.body[bi].signature()
+        body_sig_buf.push_str(s)
+        encode_dbus_value(mut bw, msg.body[bi])?
+        bi += 1u64
+    }
+    let body_bytes: Vec<u8> = bw.into_vec()
+    let body_sig_str: str = body_sig_buf.into_str_lossy()
+    validate_dbus_signature(body_sig_str)?
+
+    let w: DbusWriter = DbusWriter.with_capacity(msg.endian, 64u64 + body_bytes.len())
+    w.write_u8(msg.endian.to_wire_byte())
+    w.write_u8(msg.msg_type.to_u8())
+    w.write_u8(msg.flags)
+    w.write_u8(DBUS_PROTOCOL_VERSION)
+    w.write_u32(body_bytes.len().to_u32())
+    w.write_u32(msg.serial)
+
+    let patch: ArrayPatch = w.begin_array(8u64)
+    let has_sig_field: bool = false
+    let fi: u64 = 0u64
+    while fi < msg.fields.len() {
+        w.begin_struct()
+        match msg.fields[fi] {
+            .Path(p) => {
+                w.write_u8(HDR_FIELD_PATH)
+                w.write_variant_sig("o")?
+                w.write_object_path(p)?
+            },
+            .Interface(iface) => {
+                validate_interface_name(iface)?
+                w.write_u8(HDR_FIELD_INTERFACE)
+                w.write_variant_sig("s")?
+                w.write_str(iface)?
+            },
+            .Member(m) => {
+                validate_member_name(m)?
+                w.write_u8(HDR_FIELD_MEMBER)
+                w.write_variant_sig("s")?
+                w.write_str(m)?
+            },
+            .ErrorName(en) => {
+                validate_error_name(en)?
+                w.write_u8(HDR_FIELD_ERROR_NAME)
+                w.write_variant_sig("s")?
+                w.write_str(en)?
+            },
+            .ReplySerial(rs) => {
+                if rs == 0u32 {
+                    fail .InvalidHeaderField { code: HDR_FIELD_REPLY_SERIAL }
+                }
+                w.write_u8(HDR_FIELD_REPLY_SERIAL)
+                w.write_variant_sig("u")?
+                w.write_u32(rs)
+            },
+            .Destination(d) => {
+                validate_bus_name(d)?
+                w.write_u8(HDR_FIELD_DESTINATION)
+                w.write_variant_sig("s")?
+                w.write_str(d)?
+            },
+            .Sender(sn) => {
+                validate_bus_name(sn)?
+                w.write_u8(HDR_FIELD_SENDER)
+                w.write_variant_sig("s")?
+                w.write_str(sn)?
+            },
+            .Signature(gs) => {
+                has_sig_field = true
+                w.write_u8(HDR_FIELD_SIGNATURE)
+                w.write_variant_sig("g")?
+                w.write_signature(gs)?
+            },
+            .UnixFds(nf) => {
+                w.write_u8(HDR_FIELD_UNIX_FDS)
+                w.write_variant_sig("u")?
+                w.write_u32(nf)
+            },
+        }
+        fi += 1u64
+    }
+    if !has_sig_field && body_sig_str.len() > 0u64 {
+        w.begin_struct()
+        w.write_u8(HDR_FIELD_SIGNATURE)
+        w.write_variant_sig("g")?
+        w.write_signature(body_sig_str)?
+    }
+    w.end_array(patch)?
+    w.pad(8u64)
+    if w.len() + body_bytes.len() > DBUS_MAX_MESSAGE_LEN {
+        fail .MessageTooLarge { len: w.len() + body_bytes.len(), max_len: DBUS_MAX_MESSAGE_LEN }
+    }
+    w.buf.push_bytes(body_bytes.view_of())
+    w.into_vec()
+}

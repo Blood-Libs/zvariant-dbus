@@ -1,0 +1,123 @@
+/// Owned dynamic D-Bus / GVariant value tree (`Value` & `DictEntry`) supporting
+/// every basic type, container (`Array`, `Struct`, `Dict`), `Variant`, and
+/// GVariant `Maybe`, with lossless IEEE-754 `f64` bit storage (`F64Bits`).
+namespace zvariant_dbus
+
+/// Key-value pair inside `Value.Dict`.
+@derive(Eq, Show)
+pub struct DictEntry {
+    pub key: Value
+    pub value: Value
+}
+
+pub fn DictEntry.new(move key: Value, move value: Value) -> DictEntry {
+    DictEntry { key: move key, value: move value }
+}
+
+/// Owned dynamic runtime value for both D-Bus and GVariant wire codecs.
+@derive(Eq, Show)
+pub enum Value {
+    U8(u8)
+    Bool(bool)
+    I16(i16)
+    U16(u16)
+    I32(i32)
+    U32(u32)
+    I64(i64)
+    U64(u64)
+    /// IEEE-754 binary64 stored as raw `u64` bits for exact lossless equality.
+    F64Bits(u64)
+    /// D-Bus UNIX file descriptor index (`h`).
+    UnixFd(u32)
+    Str(str)
+    ObjectPath(str)
+    Signature(str)
+    Variant { pub sig: str, pub value: Box<Value> }
+    Array { pub elem_sig: str, pub items: Vec<Value> }
+    Struct(Vec<Value>)
+    Dict { pub key_sig: str, pub val_sig: str, pub entries: Vec<DictEntry> }
+    /// GVariant `Maybe` (`mT`) container.
+    Maybe { pub elem_sig: str, pub value: Option<Box<Value>> }
+}
+
+/// Construct a `Value.F64Bits` from an IEEE-754 `f64`.
+@inline(always)
+pub fn Value.from_f64(v: f64) -> Value {
+    .F64Bits(v.to_bits())
+}
+
+/// Extract an `f64` if `v` is `Value.F64Bits`.
+@inline(always)
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .F64Bits(bits) => .Some(std.f64.from_bits(bits)),
+        _ => .None,
+    }
+}
+
+/// Construct a `Value.Variant` automatically inferring its inner signature string.
+pub fn Value.variant(move inner: Value) -> Value {
+    let sig: str = inner.signature()
+    .Variant { sig: move sig, value: Box.new(move inner) }
+}
+
+/// Construct a `Value.Maybe` holding `.Some(inner)`.
+pub fn Value.just(move inner: Value) -> Value {
+    let esig: str = inner.signature()
+    .Maybe { elem_sig: move esig, value: .Some(Box.new(move inner)) }
+}
+
+/// Construct a `Value.Maybe` holding `.None` with explicit element signature `elem_sig`.
+pub fn Value.nothing(elem_sig: str) -> Value {
+    .Maybe { elem_sig: elem_sig.clone(), value: .None }
+}
+
+priv fn Value.write_sig(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .U8(_) => out.push_byte(SIG_BYTE),
+        .Bool(_) => out.push_byte(SIG_BOOL),
+        .I16(_) => out.push_byte(SIG_INT16),
+        .U16(_) => out.push_byte(SIG_UINT16),
+        .I32(_) => out.push_byte(SIG_INT32),
+        .U32(_) => out.push_byte(SIG_UINT32),
+        .I64(_) => out.push_byte(SIG_INT64),
+        .U64(_) => out.push_byte(SIG_UINT64),
+        .F64Bits(_) => out.push_byte(SIG_DOUBLE),
+        .UnixFd(_) => out.push_byte(SIG_UNIX_FD),
+        .Str(_) => out.push_byte(SIG_STRING),
+        .ObjectPath(_) => out.push_byte(SIG_OBJECT_PATH),
+        .Signature(_) => out.push_byte(SIG_SIGNATURE),
+        .Variant { .. } => out.push_byte(SIG_VARIANT),
+        .Array { elem_sig, .. } => {
+            out.push_byte(SIG_ARRAY)
+            out.push_str(elem_sig)
+        },
+        .Struct(fields) => {
+            out.push_byte(SIG_STRUCT_OPEN)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                fields[i].write_sig(mut out)
+                i += 1u64
+            }
+            out.push_byte(SIG_STRUCT_CLOSE)
+        },
+        .Dict { key_sig, val_sig, .. } => {
+            out.push_byte(SIG_ARRAY)
+            out.push_byte(SIG_DICT_OPEN)
+            out.push_str(key_sig)
+            out.push_str(val_sig)
+            out.push_byte(SIG_DICT_CLOSE)
+        },
+        .Maybe { elem_sig, .. } => {
+            out.push_byte(SIG_MAYBE)
+            out.push_str(elem_sig)
+        },
+    }
+}
+
+/// Compute the D-Bus / GVariant type signature string of `v`.
+pub fn Value.signature(v: Value) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    v.write_sig(mut b)
+    b.into_str_lossy()
+}

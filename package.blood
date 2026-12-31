@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation binary wire codec for D-Bus Wire Format
+/// (Specification v0.27) and GLib GVariant, with strict D-Bus type signature
+/// parsing, alignment & fixed-size layout computation, D-Bus identifier
+/// validation (`ObjectPath`, `BusName`, `InterfaceName`, `MemberName`,
+/// `ErrorName`), full D-Bus message envelope framing, and dynamic `Value`
+/// encoding/decoding.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "zvariant_dbus"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,552 @@
+/// Exhaustive tests for GLib GVariant encoding/decoding (fixed vs. variable
+/// structs & arrays, 1B/2B/4B framing offset promotion, dicts, variants, `Maybe`),
+/// `@budget(max_heap_allocs: 0)` streaming GVariant proofs, and `std.Tape`
+/// property round-trip & zero-trap fuzz tests across all codecs.
+namespace zvariant_dbus
+
+test "gvariant_basic_types_le_and_be" {
+    let endians: [Endian; 2] = [.Little, .Big]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let end: Endian = endians[ei]
+        // Bool is 1 byte in GVariant
+        let bt: Vec<u8> = encode_gvariant_value(.Bool(true), end)?
+        assert bt.len() == 1u64 && bt[0u64] == 1u8
+        assert decode_gvariant_value(bt.view_of(), "b", end)? == .Bool(true)
+
+        let bf: Vec<u8> = encode_gvariant_value(.Bool(false), end)?
+        assert bf.len() == 1u64 && bf[0u64] == 0u8
+        assert decode_gvariant_value(bf.view_of(), "b", end)? == .Bool(false)
+
+        // String is NUL-terminated without length prefix
+        let sv: Vec<u8> = encode_gvariant_value(.Str("hello"), end)?
+        assert sv.len() == 6u64 && sv[5u64] == 0u8
+        assert decode_gvariant_value(sv.view_of(), "s", end)? == .Str("hello")
+
+        // ObjectPath & Signature
+        let ov: Vec<u8> = encode_gvariant_value(.ObjectPath("/a/b"), end)?
+        assert ov.len() == 5u64 && ov[4u64] == 0u8
+        assert decode_gvariant_value(ov.view_of(), "o", end)? == .ObjectPath("/a/b")
+
+        let gv: Vec<u8> = encode_gvariant_value(.Signature("a{sv}"), end)?
+        assert gv.len() == 6u64 && gv[5u64] == 0u8
+        assert decode_gvariant_value(gv.view_of(), "g", end)? == .Signature("a{sv}")
+
+        // Signed/unsigned/f64
+        let xv: Vec<u8> = encode_gvariant_value(.I64(-987_654_321_012i64), end)?
+        assert xv.len() == 8u64
+        assert decode_gvariant_value(xv.view_of(), "x", end)? == .I64(-987_654_321_012i64)
+
+        let dv: Vec<u8> = encode_gvariant_value(Value.from_f64(2.718281828459045f64), end)?
+        assert dv.len() == 8u64
+        assert decode_gvariant_value(dv.view_of(), "d", end)? == Value.from_f64(2.718281828459045f64)
+        ei += 1u64
+    }
+}
+
+test "gvariant_fixed_vs_variable_structs_and_trailing_padding" {
+    // Fixed struct `(uy)` aligns to 4 -> 4B u32 + 1B u8 + 3B trailing zero pad = 8 bytes!
+    let s_uy: Value = .Struct([.U32(0x1122_3344u32), .U8(0xAAu8)])
+    let w_uy: Vec<u8> = encode_gvariant_value(s_uy, .Little)?
+    assert w_uy.len() == 8u64
+    assert w_uy[5u64] == 0u8 && w_uy[6u64] == 0u8 && w_uy[7u64] == 0u8
+    assert decode_gvariant_value(w_uy.view_of(), "(uy)", .Little)? == s_uy
+
+    // Fixed struct `(ty)` aligns to 8 -> 8B u64 + 1B u8 + 7B trailing pad = 16 bytes!
+    let s_ty: Value = .Struct([.U64(0xCAFE_BABE_0000_0001u64), .U8(0x7Fu8)])
+    let w_ty: Vec<u8> = encode_gvariant_value(s_ty, .Big)?
+    assert w_ty.len() == 16u64
+    assert decode_gvariant_value(w_ty.view_of(), "(ty)", .Big)? == s_ty
+
+    // Variable struct `(su)`: `"hi\0"` (3B) + 1B pad + 4B u32 + 1B offset `3` = 9 bytes!
+    let s_su: Value = .Struct([.Str("hi"), .U32(42u32)])
+    let w_su: Vec<u8> = encode_gvariant_value(s_su, .Little)?
+    assert w_su.len() == 9u64 && w_su[8u64] == 3u8
+    assert decode_gvariant_value(w_su.view_of(), "(su)", .Little)? == s_su
+
+    // Variable struct `(ssuq)`: 2 non-last var fields -> reversed offsets `[off1, off0]`
+    let s_ssuq: Value = .Struct([.Str("ab"), .Str("cde"), .U32(99u32), .U16(7u16)])
+    let w_ssuq: Vec<u8> = encode_gvariant_value(s_ssuq, .Little)?
+    // "ab\0" [0..3], "cde\0" [3..7], pad [7..8], u32 [8..12], u16 [12..14], offsets [7, 3]
+    assert w_ssuq.len() == 16u64
+    assert w_ssuq[14u64] == 7u8 && w_ssuq[15u64] == 3u8
+    assert decode_gvariant_value(w_ssuq.view_of(), "(ssuq)", .Little)? == s_ssuq
+
+    // Variable struct `(osgybnqixtd)`: all basic types together in LE & BE
+    let env: Value = .Struct([
+        .ObjectPath("/org/portal/Item_1"),
+        .Str("portal-label"),
+        .Signature("(su(tt)a{sv})"),
+        .U8(9u8),
+        .Bool(true),
+        .I16(-300i16),
+        .U16(8080u16),
+        .I32(-123456i32),
+        .I64(-9999999999i64),
+        .U64(123456789012345u64),
+        Value.from_f64(1.25f64),
+    ])
+    let w_env_le: Vec<u8> = encode_gvariant_value(env, .Little)?
+    let w_env_be: Vec<u8> = encode_gvariant_value(env, .Big)?
+    assert decode_gvariant_value(w_env_le.view_of(), "(osgybnqixtd)", .Little)? == env
+    assert decode_gvariant_value(w_env_be.view_of(), "(osgybnqixtd)", .Big)? == env
+}
+
+test "gvariant_framing_offsets_1b_2b_4b" {
+    // 1-byte framing offsets (`<= 255B`)
+    let small: Value = .Array { elem_sig: "s", items: [.Str("alpha"), .Str("beta")] }
+    let w1: Vec<u8> = encode_gvariant_value(small, .Little)?
+    // "alpha\0" (6) + "beta\0" (5) = 11 + 2*1 = 13B; offsets = [6, 11]
+    assert w1.len() == 13u64 && w1[11u64] == 6u8 && w1[12u64] == 11u8
+    assert decode_gvariant_value(w1.view_of(), "as", .Little)? == small
+
+    // 2-byte framing offsets (`256B .. 65535B`)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    let k: u64 = 0u64
+    while k < 140u64 { chunk.push_byte(97u8); k += 1u64 }
+    let s140: str = chunk.into_str_lossy()
+    let med: Value = .Array { elem_sig: "s", items: [.Str(s140.clone()), .Str(s140.clone())] }
+    let w2: Vec<u8> = encode_gvariant_value(med, .Little)?
+    // 2 * 141 = 282 bare + 2*2 = 286B; last offset (282 = 0x011A) LE -> [0x1A, 0x01]
+    assert w2.len() == 286u64
+    assert w2[284u64] == 0x1Au8 && w2[285u64] == 0x01u8
+    assert decode_gvariant_value(w2.view_of(), "as", .Little)? == med
+
+    // 4-byte framing offsets (`> 65535B`): 2 strings of 33000 bytes -> bare 66002 + 2*4 = 66010B!
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33_000u64)
+    k = 0u64
+    while k < 33_000u64 { big_b.push_byte(120u8); k += 1u64 }
+    let s33k: str = big_b.into_str_lossy()
+    let big: Value = .Array { elem_sig: "s", items: [.Str(s33k.clone()), .Str(s33k.clone())] }
+    let w4: Vec<u8> = encode_gvariant_value(big, .Little)?
+    assert w4.len() == 66_010u64
+    assert framing_offset_size(w4.len()) == 4u64
+    assert std.bytes.load_u32_le(w4.view_of(), 66_006u64) == 66_002u32
+    assert decode_gvariant_value(w4.view_of(), "as", .Little)? == big
+
+    // Edge cases: empty array `[]`, array with empty string `[""]`, nested `[[]]`
+    let empty_as: Value = .Array { elem_sig: "s", items: [] }
+    let we: Vec<u8> = encode_gvariant_value(empty_as, .Little)?
+    assert we.len() == 0u64
+    assert decode_gvariant_value(we.view_of(), "as", .Little)? == empty_as
+
+    let nested_empty: Value = .Array { elem_sig: "as", items: [.Array { elem_sig: "s", items: [] }] }
+    let wne: Vec<u8> = encode_gvariant_value(nested_empty, .Little)?
+    assert wne.len() == 1u64 && wne[0u64] == 0u8
+    assert decode_gvariant_value(wne.view_of(), "aas", .Little)? == nested_empty
+}
+
+test "gvariant_dicts_fixed_mixed_and_asv" {
+    // Fixed-fixed dict `a{ty}` (align 8, stride 16)
+    let d_ty: Value = .Dict {
+        key_sig: "t",
+        val_sig: "y",
+        entries: [
+            DictEntry.new(.U64(10u64), .U8(1u8)),
+            DictEntry.new(.U64(20u64), .U8(2u8)),
+        ],
+    }
+    let w_ty: Vec<u8> = encode_gvariant_value(d_ty, .Little)?
+    assert w_ty.len() == 32u64
+    assert decode_gvariant_value(w_ty.view_of(), "a{ty}", .Little)? == d_ty
+
+    // Fixed-var dict `a{us}` (no key framing offset inside entries, only outer array offsets)
+    let d_us: Value = .Dict {
+        key_sig: "u",
+        val_sig: "s",
+        entries: [
+            DictEntry.new(.U32(1u32), .Str("one")),
+            DictEntry.new(.U32(2u32), .Str("two")),
+        ],
+    }
+    let w_us: Vec<u8> = encode_gvariant_value(d_us, .Big)?
+    assert decode_gvariant_value(w_us.view_of(), "a{us}", .Big)? == d_us
+
+    // Var-var dict `a{sv}` with `ay` containing interior 0x00 bytes!
+    let d_sv: Value = .Dict {
+        key_sig: "s",
+        val_sig: "v",
+        entries: [
+            DictEntry.new(.Str("Bin"), Value.variant(.Array {
+                elem_sig: "y",
+                items: [.U8(0u8), .U8(1u8), .U8(0u8), .U8(255u8)],
+            })),
+            DictEntry.new(.Str("Flag"), Value.variant(.Bool(true))),
+            DictEntry.new(.Str("List"), Value.variant(.Array {
+                elem_sig: "s",
+                items: [.Str("x"), .Str("yy")],
+            })),
+            DictEntry.new(.Str("Num"), Value.variant(.U64(0x1122_3344_5566_7788u64))),
+        ],
+    }
+    let w_sv_le: Vec<u8> = encode_gvariant_value(d_sv, .Little)?
+    let w_sv_be: Vec<u8> = encode_gvariant_value(d_sv, .Big)?
+    assert decode_gvariant_value(w_sv_le.view_of(), "a{sv}", .Little)? == d_sv
+    assert decode_gvariant_value(w_sv_be.view_of(), "a{sv}", .Big)? == d_sv
+}
+
+test "gvariant_maybe_fixed_variable_and_nested" {
+    // Nothing -> 0 bytes
+    let n_u: Value = Value.nothing("u")
+    let w_nu: Vec<u8> = encode_gvariant_value(n_u, .Little)?
+    assert w_nu.len() == 0u64
+    assert decode_gvariant_value(w_nu.view_of(), "mu", .Little)? == n_u
+
+    let n_s: Value = Value.nothing("s")
+    let w_ns: Vec<u8> = encode_gvariant_value(n_s, .Little)?
+    assert w_ns.len() == 0u64
+    assert decode_gvariant_value(w_ns.view_of(), "ms", .Little)? == n_s
+
+    // Just(fixed) -> no extra trailing 0x00
+    let j_u: Value = Value.just(.U32(0x1234_5678u32))
+    let w_ju: Vec<u8> = encode_gvariant_value(j_u, .Little)?
+    assert w_ju.len() == 4u64
+    assert decode_gvariant_value(w_ju.view_of(), "mu", .Little)? == j_u
+
+    // Just(variable) -> trailing extra 0x00 after string NUL!
+    let j_s: Value = Value.just(.Str("ok"))
+    let w_js: Vec<u8> = encode_gvariant_value(j_s, .Little)?
+    assert w_js.len() == 4u64 && w_js[2u64] == 0u8 && w_js[3u64] == 0u8
+    assert decode_gvariant_value(w_js.view_of(), "ms", .Little)? == j_s
+
+    // Nested Maybe `mms`: Just(Nothing) = [0x00], Just(Just("x")) = ['x', 0, 0, 0]
+    let j_n: Value = Value.just(Value.nothing("s"))
+    let w_jn: Vec<u8> = encode_gvariant_value(j_n, .Little)?
+    assert w_jn.len() == 1u64 && w_jn[0u64] == 0u8
+    assert decode_gvariant_value(w_jn.view_of(), "mms", .Little)? == j_n
+
+    let j_j: Value = Value.just(Value.just(.Str("x")))
+    let w_jj: Vec<u8> = encode_gvariant_value(j_j, .Little)?
+    assert w_jj.len() == 4u64 && w_jj[0u64] == 120u8 && w_jj[1u64] == 0u8 && w_jj[2u64] == 0u8 && w_jj[3u64] == 0u8
+    assert decode_gvariant_value(w_jj.view_of(), "mms", .Little)? == j_j
+
+    // Maybe inside struct `(msmu)`
+    let st: Value = .Struct([Value.just(.Str("hello")), Value.nothing("u")])
+    let w_st: Vec<u8> = encode_gvariant_value(st, .Little)?
+    assert decode_gvariant_value(w_st.view_of(), "(msmu)", .Little)? == st
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_gvariant_stream_kernel(buf: [u8], endian: Endian) -> u64 fails { WireError } {
+    // Stream `(su(tt)a{sv})` in GVariant with ZERO heap allocations!
+    let sc: GVariantStructCursor = GVariantStructCursor.new(0u64, buf.len(), endian, 0u64)?
+    let name_raw: ByteSpan = sc.next_var_span(buf, 1u64, false)?
+    let name_sp: ByteSpan = gv_read_str_span(buf, name_raw.start, name_raw.end())?
+    let acc: u64 = name_sp.len
+
+    let pid: u32 = sc.read_u32(buf)?
+    acc += pid.to_u64()
+
+    let tt_sp: ByteSpan = sc.next_fixed_span(buf, 8u64, 16u64)?
+    let t0: u64 = gv_read_u64(buf, tt_sp.start, tt_sp.start + 8u64, endian)?
+    let t1: u64 = gv_read_u64(buf, tt_sp.start + 8u64, tt_sp.end(), endian)?
+    acc += (t0 & 0xFFFFu64) + (t1 & 0xFFFFu64)
+
+    let dict_sp: ByteSpan = sc.next_var_span(buf, 8u64, true)?
+    sc.finish_var()?
+
+    let it: GVariantArrayIter = GVariantArrayIter.variable(buf, dict_sp.start, dict_sp.end(), 8u64, 0u64)?
+    loop {
+        let .Some(esp) = it.next(buf)? else { break }
+        let (ksp, vsp): (ByteSpan, ByteSpan) = gv_split_dict_entry(
+            buf, esp, .None, 8u64, .None, 8u64, 0u64,
+        )?
+        acc += gv_read_str_span(buf, ksp.start, ksp.end())?.len
+        let (val_sp, sig_sp): (ByteSpan, ByteSpan) = gv_split_variant(buf, vsp.start, vsp.end())?
+        if sig_sp.len == 1u64 {
+            let tc: u8 = buf[sig_sp.start]
+            if tc == SIG_STRING {
+                acc += gv_read_str_span(buf, val_sp.start, val_sp.end())?.len
+            } else if tc == SIG_BOOL {
+                acc += if gv_read_bool(buf, val_sp.start, val_sp.end())? { 1u64 } else { 0u64 }
+            } else if tc == SIG_UINT64 {
+                acc += (gv_read_u64(buf, val_sp.start, val_sp.end(), endian)? & 0xFFFFu64)
+            } else {
+                fail .InvalidValueForType
+            }
+        } else {
+            fail .InvalidValueForType
+        }
+    }
+    acc
+}
+
+test "gvariant_zero_alloc_proof_nested_struct_and_asv" {
+    let rec: Value = .Struct([
+        .Str("dbus-broker.service"),
+        .U32(1337u32),
+        .Struct([.U64(1111u64), .U64(2222u64)]),
+        .Dict {
+            key_sig: "s",
+            val_sig: "v",
+            entries: [
+                DictEntry.new(.Str("Enabled"), Value.variant(.Bool(true))),
+                DictEntry.new(.Str("Mem"), Value.variant(.U64(4096u64))),
+                DictEntry.new(.Str("State"), Value.variant(.Str("active"))),
+            ],
+        },
+    ])
+    let w_le: Vec<u8> = encode_gvariant_value(rec, .Little)?
+    let w_be: Vec<u8> = encode_gvariant_value(rec, .Big)?
+
+    let r_le: u64 = zero_alloc_gvariant_stream_kernel(w_le.view_of(), .Little)?
+    let r_be: u64 = zero_alloc_gvariant_stream_kernel(w_be.view_of(), .Big)?
+    assert r_le == r_be && r_le > 0u64
+}
+
+test "gvariant_fixed_and_var_struct_arrays" {
+    // Fixed array of fixed structs `a(uy)` (stride 8, align 4, NO framing offsets)
+    let a_fixed: Value = .Array {
+        elem_sig: "(uy)",
+        items: [
+            .Struct([.U32(10u32), .U8(1u8)]),
+            .Struct([.U32(20u32), .U8(2u8)]),
+            .Struct([.U32(30u32), .U8(3u8)]),
+        ],
+    }
+    let wf: Vec<u8> = encode_gvariant_value(a_fixed, .Little)?
+    assert wf.len() == 24u64
+    assert decode_gvariant_value(wf.view_of(), "a(uy)", .Little)? == a_fixed
+
+    // Variable array of variable structs `a(ssuq)` (align 4 -> inter-element padding!)
+    let a_var: Value = .Array {
+        elem_sig: "(ssuq)",
+        items: [
+            .Struct([.Str("a"), .Str("bb"), .U32(100u32), .U16(1u16)]),
+            .Struct([.Str("ccc"), .Str("d"), .U32(200u32), .U16(2u16)]),
+            .Struct([.Str("eeee"), .Str("fffff"), .U32(300u32), .U16(3u16)]),
+        ],
+    }
+    let wv_le: Vec<u8> = encode_gvariant_value(a_var, .Little)?
+    let wv_be: Vec<u8> = encode_gvariant_value(a_var, .Big)?
+    assert decode_gvariant_value(wv_le.view_of(), "a(ssuq)", .Little)? == a_var
+    assert decode_gvariant_value(wv_be.view_of(), "a(ssuq)", .Big)? == a_var
+}
+
+test "gvariant_maybe_arrays_and_invalid_rejections" {
+    // Array of Maybe strings `ams`
+    let ams: Value = .Array {
+        elem_sig: "ms",
+        items: [
+            Value.nothing("s"),
+            Value.just(.Str("first")),
+            Value.nothing("s"),
+            Value.just(.Str("second")),
+        ],
+    }
+    let w: Vec<u8> = encode_gvariant_value(ams, .Little)?
+    assert decode_gvariant_value(w.view_of(), "ams", .Little)? == ams
+
+    // Variable Maybe missing trailing 0x00 must fail
+    let bad_ms: [u8; 3] = [97u8, 0u8, 1u8]
+    let r_bad_ms: std.Result<Value, WireError> = try decode_gvariant_value(bad_ms, "ms", .Little)
+    assert r_bad_ms == .Err(.MissingNul { offset: 2u64 })
+
+    // Invalid framing offset (points past end of array) must fail
+    let bad_arr: [u8; 4] = [97u8, 0u8, 10u8, 255u8]
+    let r_bad_arr: std.Result<Value, WireError> = try decode_gvariant_value(bad_arr, "as", .Little)
+    assert r_bad_arr.is_err()
+
+    // Non-monotonic framing offsets in variable array must fail
+    let non_mono: [u8; 8] = [97u8, 0u8, 98u8, 0u8, 99u8, 0u8, 4u8, 2u8]
+    let r_nm: std.Result<Value, WireError> = try decode_gvariant_value(non_mono, "as", .Little)
+    assert r_nm.is_err()
+}
+
+test "gvariant_variant_missing_separator_and_depth_limit" {
+    let no_sep: [u8; 3] = [115u8, 115u8, 115u8]
+    let r1: std.Result<Value, WireError> = try decode_gvariant_value(no_sep, "v", .Little)
+    assert r1 == .Err(.MissingVariantSeparator { offset: 0u64 })
+
+    // 65 nested variants in GVariant: `42` followed by `\0y` and 64 `\0v`
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+    buf.push_byte(42u8)
+    buf.push_byte(0u8)
+    buf.push_byte(SIG_BYTE)
+    let i: u64 = 0u64
+    while i < 65u64 {
+        buf.push_byte(0u8)
+        buf.push_byte(SIG_VARIANT)
+        i += 1u64
+    }
+    let r2: std.Result<Value, WireError> = try decode_gvariant_value(buf.view_of(), "v", .Little)
+    assert r2 == .Err(.DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH })
+}
+
+// ---------------------------------------------------------------------------
+// Property & Fuzz Tests (`std.Tape`) — Round-Trip + Zero-Trap Guarantees
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 { t.pick(256u64).to_u8() }
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (t.pick(256u64).to_u16() << 8u16) | t.pick(256u64).to_u16()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    (tape_u16(mut t).to_u32() << 16u32) | tape_u16(mut t).to_u32()
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    (tape_u32(mut t).to_u64() << 32u64) | tape_u32(mut t).to_u64()
+}
+
+priv fn tape_ascii(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(97u8 + t.pick(26u64).to_u8())
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(tape_u8(mut t))
+        i += 1u64
+    }
+    out
+}
+
+test "prop_dbus_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let end: Endian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let val: Value = .Struct([
+        .Str(tape_ascii(mut t, 20u64)),
+        .U32(tape_u32(mut t)),
+        .Struct([.U64(tape_u64(mut t)), .U64(tape_u64(mut t))]),
+        .Dict {
+            key_sig: "s",
+            val_sig: "v",
+            entries: [
+                DictEntry.new(.Str("a_flag"), Value.variant(.Bool(t.pick(2u64) == 1u64))),
+                DictEntry.new(.Str("b_i32"), Value.variant(.I32(tape_u32(mut t).to_i32()))),
+                DictEntry.new(.Str("c_f64"), Value.variant(.F64Bits(tape_u64(mut t)))),
+                DictEntry.new(.Str("d_str"), Value.variant(.Str(tape_ascii(mut t, 16u64)))),
+                DictEntry.new(.Str("e_path"), Value.variant(.ObjectPath("/org/test/Obj_1"))),
+            ],
+        },
+    ])
+    let wire: Vec<u8> = to_dbus_bytes(val, end)?
+    let dec: Value = from_dbus_bytes(wire.view_of(), "(su(tt)a{sv})", end)?
+    assert dec == val
+}
+
+test "prop_gvariant_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let end: Endian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let m_field: Value = if t.pick(2u64) == 0u64 {
+        Value.nothing("s")
+    } else {
+        Value.just(.Str(tape_ascii(mut t, 16u64)))
+    }
+    let arr_n: u64 = t.pick(5u64)
+    let items: Vec<Value> = []
+    let i: u64 = 0u64
+    while i < arr_n {
+        items.push(.Struct([
+            .Str(tape_ascii(mut t, 12u64)),
+            .Str(tape_ascii(mut t, 12u64)),
+            .U32(tape_u32(mut t)),
+            .U16(tape_u16(mut t)),
+        ]))
+        i += 1u64
+    }
+    let val: Value = .Struct([
+        .U8(tape_u8(mut t)),
+        .Bool(t.pick(2u64) == 1u64),
+        .I16(tape_u16(mut t).to_i16()),
+        .I64(tape_u64(mut t).to_i64()),
+        move m_field,
+        .Array { elem_sig: "(ssuq)", items: move items },
+    ])
+    let wire: Vec<u8> = encode_gvariant_value(val, end)?
+    let dec: Value = decode_gvariant_value(wire.view_of(), "(ybnxmsa(ssuq))", end)?
+    assert dec == val
+}
+
+test "prop_dbus_message_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let end: Endian = if t.pick(2u64) == 0u64 { .Little } else { .Big }
+    let serial: u32 = 1u32 + (tape_u32(mut t) % 1_000_000u32)
+    let msg: DbusMessage = DbusMessage {
+        endian: end,
+        msg_type: .MethodCall,
+        flags: (t.pick(8u64)).to_u8(),
+        serial,
+        fields: [
+            .Path("/org/freedesktop/DBus"),
+            .Interface("org.freedesktop.DBus"),
+            .Member("Hello"),
+            .Destination("org.freedesktop.DBus"),
+            .Signature("st"),
+        ],
+        body: [.Str(tape_ascii(mut t, 24u64)), .U64(tape_u64(mut t))],
+    }
+    let wire: Vec<u8> = encode_dbus_message(msg)?
+    let dec: DbusMessage = decode_dbus_message(wire.view_of())?
+    assert dec == msg
+}
+
+test "prop_signature_and_ident_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 96u64)
+    let s: [u8] = raw.view_of()
+    let r1: std.Result<(), WireError> = try validate_dbus_signature(s)
+    let r2: std.Result<(), WireError> = try validate_gvariant_signature(s)
+    let r3: std.Result<u64, WireError> = try alignment(s, .DBus)
+    let r4: std.Result<u64, WireError> = try alignment(s, .GVariant)
+    let r5: std.Result<Option<u64>, WireError> = try fixed_size(s)
+    let r6: std.Result<(), WireError> = try validate_object_path(s)
+    let r7: std.Result<(), WireError> = try validate_bus_name(s)
+    let r8: std.Result<(), WireError> = try validate_interface_name(s)
+    let r9: std.Result<(), WireError> = try validate_member_name(s)
+    assert (r1.is_ok() || r1.is_err())
+        && (r2.is_ok() || r2.is_err())
+        && (r3.is_ok() || r3.is_err())
+        && (r4.is_ok() || r4.is_err())
+        && (r5.is_ok() || r5.is_err())
+        && (r6.is_ok() || r6.is_err())
+        && (r7.is_ok() || r7.is_err())
+        && (r8.is_ok() || r8.is_err())
+        && (r9.is_ok() || r9.is_err())
+}
+
+test "prop_dbus_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 160u64)
+    let s: [u8] = raw.view_of()
+    let r1: std.Result<DbusMessageHeader, WireError> = try parse_dbus_message_header(s)
+    let r2: std.Result<DbusMessage, WireError> = try decode_dbus_message(s)
+    let r3: std.Result<Value, WireError> = try from_dbus_bytes(s, "(su(tt)a{sv})", .Little)
+    let r4: std.Result<Value, WireError> = try from_dbus_bytes(s, "a(ssuq)", .Big)
+    let r5: std.Result<Value, WireError> = try from_dbus_bytes(s, "v", .Little)
+    assert (r1.is_ok() || r1.is_err())
+        && (r2.is_ok() || r2.is_err())
+        && (r3.is_ok() || r3.is_err())
+        && (r4.is_ok() || r4.is_err())
+        && (r5.is_ok() || r5.is_err())
+}
+
+test "prop_gvariant_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 160u64)
+    let s: [u8] = raw.view_of()
+    let r1: std.Result<Value, WireError> = try decode_gvariant_value(s, "(su(tt)a{sv})", .Little)
+    let r2: std.Result<Value, WireError> = try decode_gvariant_value(s, "a(ssuq)", .Big)
+    let r3: std.Result<Value, WireError> = try decode_gvariant_value(s, "(osgybnqixtd)", .Little)
+    let r4: std.Result<Value, WireError> = try decode_gvariant_value(s, "a{sv}", .Little)
+    let r5: std.Result<Value, WireError> = try decode_gvariant_value(s, "mms", .Little)
+    let r6: std.Result<Value, WireError> = try decode_gvariant_value(s, "v", .Big)
+    assert (r1.is_ok() || r1.is_err())
+        && (r2.is_ok() || r2.is_err())
+        && (r3.is_ok() || r3.is_err())
+        && (r4.is_ok() || r4.is_err())
+        && (r5.is_ok() || r5.is_err())
+        && (r6.is_ok() || r6.is_err())
+}

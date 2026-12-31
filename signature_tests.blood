@@ -1,0 +1,313 @@
+/// Exhaustive tests for D-Bus & GVariant type signature validation, alignment,
+/// GVariant fixed-size layout computation, zero-alloc `SigCursor`, parsed AST
+/// formatting, and D-Bus identifier validators.
+namespace zvariant_dbus
+
+test "sig_valid_dbus_types_and_containers" {
+    let valid: Vec<str> = [
+        "",
+        "y", "b", "n", "q", "i", "u", "x", "t", "d", "h", "s", "o", "g", "v",
+        "ay", "as", "av", "a(ssuq)",
+        "a{sv}", "a{ss}", "a{uv}", "a{yt}", "a{sa{sv}}", "a{sa(ux)}",
+        "(y)", "(su(tt)a{sv})", "(osgybnqixtd)", "((yyyyuu)a(yv))",
+        "ybnqiuxtdhsogv",
+    ]
+    let i: u64 = 0u64
+    while i < valid.len() {
+        validate_dbus_signature(valid[i])?
+        validate_gvariant_signature(valid[i])?
+        i += 1u64
+    }
+    validate_single_complete_type("(su(tt)a{sv})", .DBus)?
+    validate_single_complete_type("a{sv}", .DBus)?
+    validate_single_complete_type("a(ssuq)", .DBus)?
+}
+
+test "sig_rejects_invalid_dbus_signatures" {
+    let bad: Vec<str> = [
+        "z",
+        "a",
+        "a{}",
+        "a{s",
+        "a{s}",
+        "a{sv",
+        "{sv}",
+        "a{vv}",
+        "a{(ii)s}",
+        "a{ays}",
+        "()",
+        "(x",
+        "(x())",
+        "(xs",
+        "xs)",
+        "s/",
+        "ms",
+        "a{smu}",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        let r: std.Result<(), WireError> = try validate_dbus_signature(bad[i])
+        assert r.is_err()
+        i += 1u64
+    }
+
+    // Specific error variant checks
+    let r_empty_struct: std.Result<(), WireError> = try validate_dbus_signature("()")
+    assert r_empty_struct == .Err(.EmptyStruct { offset: 0u64 })
+
+    let r_dict_outside: std.Result<(), WireError> = try validate_dbus_signature("{sv}")
+    assert r_dict_outside == .Err(.DictOutsideArray { offset: 0u64 })
+
+    let r_bad_key: std.Result<(), WireError> = try validate_dbus_signature("a{vv}")
+    assert r_bad_key == .Err(.InvalidDictKey { byte: SIG_VARIANT })
+
+    let r_maybe_dbus: std.Result<(), WireError> = try validate_dbus_signature("ms")
+    assert r_maybe_dbus == .Err(.MaybeNotAllowedInDbus { offset: 0u64 })
+
+    // Single complete type rejects empty and multi-type sequences
+    let r_empty: std.Result<(), WireError> = try validate_single_complete_type("", .DBus)
+    assert r_empty == .Err(.EmptySignature)
+    let r_multi: std.Result<(), WireError> = try validate_single_complete_type("uu", .DBus)
+    assert r_multi.is_err()
+}
+
+test "sig_length_and_nesting_depth_limits" {
+    // Exactly 255 bytes allowed, 256 bytes rejected
+    let b255: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < 255u64 {
+        b255.push_byte(SIG_UINT32)
+        i += 1u64
+    }
+    validate_dbus_signature(b255.view_of())?
+    b255.push_byte(SIG_UINT32)
+    let r256: std.Result<(), WireError> = try validate_dbus_signature(b255.view_of())
+    assert r256 == .Err(.SignatureTooLong { len: 256u64 })
+
+    // 32 nested structs accepted, 33 rejected
+    let s32: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65u64)
+    let j: u64 = 0u64
+    while j < 32u64 { s32.push_byte(SIG_STRUCT_OPEN); j += 1u64 }
+    s32.push_byte(SIG_INT32)
+    j = 0u64
+    while j < 32u64 { s32.push_byte(SIG_STRUCT_CLOSE); j += 1u64 }
+    validate_single_complete_type(s32.view_of(), .DBus)?
+
+    let s33: std.bytes.Bytes = std.bytes.Bytes.with_capacity(67u64)
+    j = 0u64
+    while j < 33u64 { s33.push_byte(SIG_STRUCT_OPEN); j += 1u64 }
+    s33.push_byte(SIG_INT32)
+    j = 0u64
+    while j < 33u64 { s33.push_byte(SIG_STRUCT_CLOSE); j += 1u64 }
+    let rs33: std.Result<(), WireError> = try validate_single_complete_type(s33.view_of(), .DBus)
+    assert rs33 == .Err(.DepthLimitExceeded { max_depth: MAX_STRUCT_DEPTH })
+
+    // 32 nested arrays accepted, 33 rejected
+    let a32: std.bytes.Bytes = std.bytes.Bytes.with_capacity(33u64)
+    j = 0u64
+    while j < 32u64 { a32.push_byte(SIG_ARRAY); j += 1u64 }
+    a32.push_byte(SIG_BYTE)
+    validate_single_complete_type(a32.view_of(), .DBus)?
+
+    let a33: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64)
+    j = 0u64
+    while j < 33u64 { a33.push_byte(SIG_ARRAY); j += 1u64 }
+    a33.push_byte(SIG_BYTE)
+    let ra33: std.Result<(), WireError> = try validate_single_complete_type(a33.view_of(), .DBus)
+    assert ra33 == .Err(.DepthLimitExceeded { max_depth: MAX_ARRAY_DEPTH })
+
+    // 32 arrays + 32 structs = 64 containers accepted
+    let alt64: std.bytes.Bytes = std.bytes.Bytes.with_capacity(97u64)
+    j = 0u64
+    while j < 32u64 {
+        alt64.push_byte(SIG_ARRAY)
+        alt64.push_byte(SIG_STRUCT_OPEN)
+        j += 1u64
+    }
+    alt64.push_byte(SIG_UINT32)
+    j = 0u64
+    while j < 32u64 {
+        alt64.push_byte(SIG_STRUCT_CLOSE)
+        j += 1u64
+    }
+    validate_single_complete_type(alt64.view_of(), .DBus)?
+}
+
+test "sig_gvariant_maybe_validation" {
+    validate_single_complete_type("ms", .GVariant)?
+    validate_single_complete_type("mu", .GVariant)?
+    validate_single_complete_type("m(su)", .GVariant)?
+    validate_single_complete_type("a{smv}", .GVariant)?
+    validate_single_complete_type("mms", .GVariant)?
+
+    let r_bare: std.Result<(), WireError> = try validate_single_complete_type("m", .GVariant)
+    assert r_bare.is_err()
+}
+
+test "sig_alignment_dbus_vs_gvariant" {
+    // D-Bus alignments
+    assert alignment("y", .DBus)? == 1u64
+    assert alignment("g", .DBus)? == 1u64
+    assert alignment("v", .DBus)? == 1u64
+    assert alignment("n", .DBus)? == 2u64
+    assert alignment("q", .DBus)? == 2u64
+    assert alignment("b", .DBus)? == 4u64
+    assert alignment("i", .DBus)? == 4u64
+    assert alignment("u", .DBus)? == 4u64
+    assert alignment("h", .DBus)? == 4u64
+    assert alignment("s", .DBus)? == 4u64
+    assert alignment("o", .DBus)? == 4u64
+    assert alignment("ay", .DBus)? == 4u64
+    assert alignment("a{sv}", .DBus)? == 4u64
+    assert alignment("x", .DBus)? == 8u64
+    assert alignment("t", .DBus)? == 8u64
+    assert alignment("d", .DBus)? == 8u64
+    assert alignment("(y)", .DBus)? == 8u64
+    assert alignment("(yy)", .DBus)? == 8u64
+
+    // GVariant alignments
+    assert alignment("y", .GVariant)? == 1u64
+    assert alignment("b", .GVariant)? == 1u64
+    assert alignment("s", .GVariant)? == 1u64
+    assert alignment("o", .GVariant)? == 1u64
+    assert alignment("g", .GVariant)? == 1u64
+    assert alignment("n", .GVariant)? == 2u64
+    assert alignment("q", .GVariant)? == 2u64
+    assert alignment("i", .GVariant)? == 4u64
+    assert alignment("u", .GVariant)? == 4u64
+    assert alignment("h", .GVariant)? == 4u64
+    assert alignment("x", .GVariant)? == 8u64
+    assert alignment("t", .GVariant)? == 8u64
+    assert alignment("d", .GVariant)? == 8u64
+    assert alignment("v", .GVariant)? == 8u64
+    assert alignment("(yy)", .GVariant)? == 1u64
+    assert alignment("(yq)", .GVariant)? == 2u64
+    assert alignment("(yu)", .GVariant)? == 4u64
+    assert alignment("(ssuq)", .GVariant)? == 4u64
+    assert alignment("(su(tt)a{sv})", .GVariant)? == 8u64
+    assert alignment("a{yy}", .GVariant)? == 1u64
+    assert alignment("a{yu}", .GVariant)? == 4u64
+    assert alignment("a{sv}", .GVariant)? == 8u64
+    assert alignment("ms", .GVariant)? == 1u64
+    assert alignment("mu", .GVariant)? == 4u64
+    assert alignment("mt", .GVariant)? == 8u64
+}
+
+test "sig_gvariant_fixed_size" {
+    assert fixed_size("y")? == .Some(1u64)
+    assert fixed_size("b")? == .Some(1u64)
+    assert fixed_size("n")? == .Some(2u64)
+    assert fixed_size("q")? == .Some(2u64)
+    assert fixed_size("i")? == .Some(4u64)
+    assert fixed_size("u")? == .Some(4u64)
+    assert fixed_size("h")? == .Some(4u64)
+    assert fixed_size("x")? == .Some(8u64)
+    assert fixed_size("t")? == .Some(8u64)
+    assert fixed_size("d")? == .Some(8u64)
+
+    assert fixed_size("(yy)")? == .Some(2u64)
+    assert fixed_size("(yu)")? == .Some(8u64)
+    assert fixed_size("(uy)")? == .Some(8u64)
+    assert fixed_size("(tt)")? == .Some(16u64)
+    assert fixed_size("(ty)")? == .Some(16u64)
+    assert fixed_size("((yy)u)")? == .Some(8u64)
+
+    assert fixed_size("s")? == .None
+    assert fixed_size("o")? == .None
+    assert fixed_size("g")? == .None
+    assert fixed_size("v")? == .None
+    assert fixed_size("ay")? == .None
+    assert fixed_size("a{uu}")? == .None
+    assert fixed_size("mu")? == .None
+    assert fixed_size("(su)")? == .None
+    assert fixed_size("(ssuq)")? == .None
+    assert fixed_size("(su(tt)a{sv})")? == .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_cursor_walk(sig: [u8]) -> u64 fails { WireError } {
+    let cur: SigCursor = SigCursor.new(sig)
+    let count: u64 = 0u64
+    let total_align: u64 = 0u64
+    loop {
+        let .Some(sp) = cur.next_complete_type(sig, .DBus)? else { break }
+        total_align += alignment_of_span(sig, sp, .DBus)?
+        count += 1u64
+    }
+    count * 100u64 + total_align
+}
+
+test "sig_cursor_zero_alloc_proof" {
+    let s: str = "o(su(tt)a{sv})a(ssuq)gy"
+    // 5 complete types: o(4), (su(tt)a{sv})(8), a(ssuq)(4), g(1), y(1) -> align sum = 18
+    let res: u64 = zero_alloc_cursor_walk(s)?
+    assert res == 518u64
+}
+
+test "sig_ast_parse_and_format_roundtrip" {
+    let cases: Vec<str> = [
+        "y", "s", "o", "g", "v", "a{sv}", "(su(tt)a{sv})", "a(ssuq)", "((yyyyuu)a(yv))",
+    ]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let ast: Signature = parse_signature(cases[i], .DBus)?
+        assert ast.format() == cases[i]
+        i += 1u64
+    }
+    let gv_ast: Signature = parse_signature("a{sm(su)}", .GVariant)?
+    assert gv_ast.format() == "a{sm(su)}"
+}
+
+test "ident_object_path_validation" {
+    validate_object_path("/")?
+    validate_object_path("/a")?
+    validate_object_path("/a/b_c/0")?
+    validate_object_path("/org/freedesktop/systemd1/unit/sshd_2eservice")?
+
+    let bad: Vec<str> = [
+        "", "a", "a/b", "//", "/a/", "/a//b", "/a.b", "/a-b", "/a b", "/a/b/",
+    ]
+    let i: u64 = 0u64
+    while i < bad.len() {
+        let r: std.Result<(), WireError> = try validate_object_path(bad[i])
+        assert r.is_err()
+        i += 1u64
+    }
+}
+
+test "ident_bus_interface_member_error_validation" {
+    validate_bus_name(":1.42")?
+    validate_bus_name(":1.0-foo_bar")?
+    validate_bus_name("org.freedesktop.DBus")?
+    validate_bus_name("org.my-service.Node_1")?
+
+    let bad_bus: Vec<str> = ["", "nodot", ":", ":1", ":1.", ".a.b", "a..b", "org.1bad", "org.bad!"]
+    let i: u64 = 0u64
+    while i < bad_bus.len() {
+        let r: std.Result<(), WireError> = try validate_bus_name(bad_bus[i])
+        assert r.is_err()
+        i += 1u64
+    }
+
+    validate_interface_name("org.freedesktop.DBus.Properties")?
+    validate_error_name("org.freedesktop.DBus.Error.InvalidArgs")?
+    validate_member_name("GetAll")?
+    validate_member_name("_private_method_2")?
+
+    let bad_iface: Vec<str> = ["", "Single", "org.1digit", "org.dash-bad", "org..dup", ".lead"]
+    i = 0u64
+    while i < bad_iface.len() {
+        let ri: std.Result<(), WireError> = try validate_interface_name(bad_iface[i])
+        let re: std.Result<(), WireError> = try validate_error_name(bad_iface[i])
+        assert ri.is_err() && re.is_err()
+        i += 1u64
+    }
+
+    let bad_member: Vec<str> = ["", "1start", "has.dot", "has-dash"]
+    i = 0u64
+    while i < bad_member.len() {
+        let rm: std.Result<(), WireError> = try validate_member_name(bad_member[i])
+        assert rm.is_err()
+        i += 1u64
+    }
+}

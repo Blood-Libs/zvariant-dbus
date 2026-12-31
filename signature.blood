@@ -1,0 +1,751 @@
+/// D-Bus Specification v0.27 & GLib GVariant type signature parser, validator,
+/// zero-allocation `SigCursor`, alignment / fixed-size layout calculator, and
+/// D-Bus identifier validators (`ObjectPath`, `BusName`, `InterfaceName`,
+/// `MemberName`, `ErrorName`).
+///
+/// All validation, cursor stepping, alignment, and fixed-size calculations are
+/// strictly zero-allocation (`@budget(max_heap_allocs: 0)` compatible).
+namespace zvariant_dbus
+
+/// Maximum signature length in bytes (excluding terminating NUL) per D-Bus Spec v0.27.
+pub const MAX_SIGNATURE_LEN: u64 = 255u64
+
+/// Maximum D-Bus identifier length (`BusName`, `InterfaceName`, `MemberName`, `ErrorName`).
+pub const MAX_NAME_LEN: u64 = 255u64
+
+/// Maximum struct container nesting depth per D-Bus Spec v0.27.
+pub const MAX_STRUCT_DEPTH: u8 = 32u8
+
+/// Maximum array container nesting depth per D-Bus Spec v0.27.
+pub const MAX_ARRAY_DEPTH: u8 = 32u8
+
+/// Maximum combined container nesting depth (arrays + structs + variants + maybes).
+pub const MAX_CONTAINER_DEPTH: u8 = 64u8
+
+// D-Bus / GVariant ASCII type code constants
+pub const SIG_BYTE: u8 = 121u8        // 'y'
+pub const SIG_BOOL: u8 = 98u8         // 'b'
+pub const SIG_INT16: u8 = 110u8       // 'n'
+pub const SIG_UINT16: u8 = 113u8      // 'q'
+pub const SIG_INT32: u8 = 105u8       // 'i'
+pub const SIG_UINT32: u8 = 117u8      // 'u'
+pub const SIG_INT64: u8 = 120u8       // 'x'
+pub const SIG_UINT64: u8 = 116u8      // 't'
+pub const SIG_DOUBLE: u8 = 100u8      // 'd'
+pub const SIG_UNIX_FD: u8 = 104u8     // 'h'
+pub const SIG_STRING: u8 = 115u8      // 's'
+pub const SIG_OBJECT_PATH: u8 = 111u8 // 'o'
+pub const SIG_SIGNATURE: u8 = 103u8   // 'g'
+pub const SIG_VARIANT: u8 = 118u8     // 'v'
+pub const SIG_ARRAY: u8 = 97u8        // 'a'
+pub const SIG_MAYBE: u8 = 109u8       // 'm' (GVariant only)
+pub const SIG_STRUCT_OPEN: u8 = 40u8  // '('
+pub const SIG_STRUCT_CLOSE: u8 = 41u8 // ')'
+pub const SIG_DICT_OPEN: u8 = 123u8   // '{'
+pub const SIG_DICT_CLOSE: u8 = 125u8  // '}'
+
+/// True if `b` is one of the 13 D-Bus basic types (`y b n q i u x t d h s o g`).
+/// Basic types are valid dictionary keys (`{KV}`) per D-Bus Specification v0.27.
+@inline(always)
+pub fn is_basic_type(b: u8) -> bool {
+    match b {
+        121u8 | 98u8 | 110u8 | 113u8 | 105u8 | 117u8 | 120u8 | 116u8 | 100u8 | 104u8 | 115u8 | 111u8 | 103u8 => true,
+        _ => false,
+    }
+}
+
+/// True if `b` is a fixed-size basic numeric/boolean/fd type (`y b n q i u x t d h`).
+@inline(always)
+pub fn is_fixed_basic_type(b: u8) -> bool {
+    match b {
+        121u8 | 98u8 | 110u8 | 113u8 | 105u8 | 117u8 | 120u8 | 116u8 | 100u8 | 104u8 => true,
+        _ => false,
+    }
+}
+
+/// Container nesting depth counter (`@derive(Copy)` for zero-alloc recursion guards).
+@derive(Copy, Eq, Show)
+pub struct DepthState {
+    pub structs: u8
+    pub arrays: u8
+    pub total: u8
+}
+
+@inline(always)
+pub fn DepthState.zero() -> DepthState {
+    DepthState { structs: 0u8, arrays: 0u8, total: 0u8 }
+}
+
+@inline(always)
+pub fn DepthState.inc_struct(d: DepthState) -> DepthState fails { WireError } {
+    if d.structs >= MAX_STRUCT_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_STRUCT_DEPTH }
+    }
+    if d.total >= MAX_CONTAINER_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH }
+    }
+    DepthState { structs: d.structs + 1u8, arrays: d.arrays, total: d.total + 1u8 }
+}
+
+@inline(always)
+pub fn DepthState.inc_array(d: DepthState) -> DepthState fails { WireError } {
+    if d.arrays >= MAX_ARRAY_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_ARRAY_DEPTH }
+    }
+    if d.total >= MAX_CONTAINER_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH }
+    }
+    DepthState { structs: d.structs, arrays: d.arrays + 1u8, total: d.total + 1u8 }
+}
+
+@inline(always)
+pub fn DepthState.inc_container(d: DepthState) -> DepthState fails { WireError } {
+    if d.total >= MAX_CONTAINER_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH }
+    }
+    DepthState { structs: d.structs, arrays: d.arrays, total: d.total + 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation SigCursor
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation cursor over a D-Bus or GVariant type signature byte slice.
+///
+/// Steps across complete types (`next_complete_type`) without allocating any
+/// heap memory (`@budget(max_heap_allocs: 0)` proven).
+@derive(Copy, Eq, Show)
+pub struct SigCursor {
+    pub pos: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn SigCursor.new(sig: [u8]) -> SigCursor {
+    SigCursor { pos: 0u64, end: sig.len() }
+}
+
+@inline(always)
+pub fn SigCursor.from_span(span: ByteSpan) -> SigCursor {
+    SigCursor { pos: span.start, end: span.start + span.len }
+}
+
+@inline(always)
+pub fn SigCursor.is_empty(c: SigCursor) -> bool {
+    c.pos >= c.end
+}
+
+@inline(always)
+pub fn SigCursor.remaining(c: SigCursor) -> u64 {
+    if c.pos >= c.end { 0u64 } else { c.end - c.pos }
+}
+
+@inline(always)
+pub fn SigCursor.peek(c: SigCursor, sig: [u8]) -> Option<u8> {
+    if c.pos >= c.end { .None } else { .Some(sig[c.pos]) }
+}
+
+/// Internal recursive scanner validating and advancing over one complete type
+/// starting at `pos` within `sig[..end]`. Returns the end offset of that complete type.
+priv fn scan_complete_type(
+    sig: [u8],
+    pos: u64,
+    end: u64,
+    format: Format,
+    depth: DepthState,
+) -> u64 fails { WireError } {
+    if pos >= end {
+        fail .InvalidSignature { offset: pos }
+    }
+    let b: u8 = sig[pos]
+    if is_basic_type(b) || b == SIG_VARIANT {
+        return pos + 1u64
+    }
+    if b == SIG_ARRAY {
+        let next_depth: DepthState = depth.inc_array()?
+        let elem_pos: u64 = pos + 1u64
+        if elem_pos >= end {
+            fail .InvalidSignature { offset: elem_pos }
+        }
+        if sig[elem_pos] == SIG_DICT_OPEN {
+            // Dict entry `{KV}` immediately inside array `a{KV}`
+            let key_pos: u64 = elem_pos + 1u64
+            if key_pos >= end {
+                fail .InvalidSignature { offset: key_pos }
+            }
+            let key_b: u8 = sig[key_pos]
+            if !is_basic_type(key_b) {
+                fail .InvalidDictKey { byte: key_b }
+            }
+            let val_end: u64 = scan_complete_type(sig, key_pos + 1u64, end, format, next_depth)?
+            if val_end >= end || sig[val_end] != SIG_DICT_CLOSE {
+                fail .InvalidSignature { offset: val_end }
+            }
+            return val_end + 1u64
+        }
+        return scan_complete_type(sig, elem_pos, end, format, next_depth)?
+    }
+    if b == SIG_STRUCT_OPEN {
+        let next_depth: DepthState = depth.inc_struct()?
+        let cur: u64 = pos + 1u64
+        if cur >= end {
+            fail .InvalidSignature { offset: cur }
+        }
+        if sig[cur] == SIG_STRUCT_CLOSE {
+            fail .EmptyStruct { offset: pos }
+        }
+        while cur < end && sig[cur] != SIG_STRUCT_CLOSE {
+            cur = scan_complete_type(sig, cur, end, format, next_depth)?
+        }
+        if cur >= end || sig[cur] != SIG_STRUCT_CLOSE {
+            fail .InvalidSignature { offset: cur }
+        }
+        return cur + 1u64
+    }
+    if b == SIG_MAYBE {
+        match format {
+            .DBus => fail .MaybeNotAllowedInDbus { offset: pos },
+            .GVariant => {
+                let next_depth: DepthState = depth.inc_container()?
+                return scan_complete_type(sig, pos + 1u64, end, format, next_depth)?
+            },
+        }
+    }
+    if b == SIG_DICT_OPEN {
+        fail .DictOutsideArray { offset: pos }
+    }
+    fail .InvalidSignature { offset: pos }
+}
+
+/// Validate and advance the cursor across the next complete type, returning its
+/// zero-copy `ByteSpan` (or `.None` when the cursor has reached `end`).
+pub fn SigCursor.next_complete_type(
+    mut c: SigCursor,
+    sig: [u8],
+    format: Format,
+) -> Option<ByteSpan> fails { WireError } {
+    if c.pos >= c.end {
+        return .None
+    }
+    let start: u64 = c.pos
+    let next_end: u64 = scan_complete_type(sig, start, c.end, format, DepthState.zero())?
+    c.pos = next_end
+    .Some(ByteSpan { start, len: next_end - start })
+}
+
+/// Validate a sequence of zero or more complete types (length `<= 255` bytes).
+pub fn validate_signature(sig: [u8], format: Format) fails { WireError } {
+    if sig.len() > MAX_SIGNATURE_LEN {
+        fail .SignatureTooLong { len: sig.len() }
+    }
+    let cur: SigCursor = SigCursor.new(sig)
+    loop {
+        let .Some(_) = cur.next_complete_type(sig, format)? else { break }
+    }
+}
+
+/// Validate a D-Bus signature (zero or more complete types, `<= 255` bytes, no `m`).
+pub fn validate_dbus_signature(sig: [u8]) fails { WireError } {
+    validate_signature(sig, .DBus)?
+}
+
+/// Validate a GVariant signature (zero or more complete types, `<= 255` bytes, allows `m`).
+pub fn validate_gvariant_signature(sig: [u8]) fails { WireError } {
+    validate_signature(sig, .GVariant)?
+}
+
+/// Validate that `sig` contains strictly ONE complete type (`1..=255` bytes).
+pub fn validate_single_complete_type(sig: [u8], format: Format) fails { WireError } {
+    if sig.len() == 0u64 {
+        fail .EmptySignature
+    }
+    if sig.len() > MAX_SIGNATURE_LEN {
+        fail .SignatureTooLong { len: sig.len() }
+    }
+    let end_pos: u64 = scan_complete_type(sig, 0u64, sig.len(), format, DepthState.zero())?
+    if end_pos != sig.len() {
+        fail .InvalidSignature { offset: end_pos }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment & GVariant Fixed-Size Layout Computation (Zero-Allocation)
+// ---------------------------------------------------------------------------
+
+priv fn alignment_span(sig: [u8], start: u64, end: u64, format: Format, depth: u8) -> u64 fails { WireError } {
+    if depth > MAX_CONTAINER_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH }
+    }
+    if start >= end {
+        fail .EmptySignature
+    }
+    let b: u8 = sig[start]
+    match format {
+        .DBus => match b {
+            121u8 | 103u8 | 118u8 => 1u64,
+            110u8 | 113u8 => 2u64,
+            98u8 | 105u8 | 117u8 | 104u8 | 115u8 | 111u8 | 97u8 => 4u64,
+            120u8 | 116u8 | 100u8 | 40u8 | 123u8 => 8u64,
+            109u8 => fail .MaybeNotAllowedInDbus { offset: start },
+            _ => fail .InvalidSignature { offset: start },
+        },
+        .GVariant => match b {
+            121u8 | 98u8 | 115u8 | 111u8 | 103u8 => 1u64,
+            110u8 | 113u8 => 2u64,
+            105u8 | 117u8 | 104u8 => 4u64,
+            120u8 | 116u8 | 100u8 | 118u8 => 8u64,
+            97u8 | 109u8 => {
+                if start + 1u64 >= end {
+                    fail .InvalidSignature { offset: start + 1u64 }
+                }
+                alignment_span(sig, start + 1u64, end, .GVariant, depth + 1u8)?
+            },
+            40u8 => {
+                if end < start + 2u64 || sig[end - 1u64] != SIG_STRUCT_CLOSE {
+                    fail .InvalidSignature { offset: start }
+                }
+                let inner_end: u64 = end - 1u64
+                if start + 1u64 == inner_end {
+                    fail .EmptyStruct { offset: start }
+                }
+                let cur: SigCursor = SigCursor { pos: start + 1u64, end: inner_end }
+                let max_a: u64 = 1u64
+                loop {
+                    let .Some(fspan) = cur.next_complete_type(sig, .GVariant)? else { break }
+                    let fa: u64 = alignment_span(sig, fspan.start, fspan.end(), .GVariant, depth + 1u8)?
+                    if fa > max_a {
+                        max_a = fa
+                    }
+                }
+                max_a
+            },
+            123u8 => {
+                if end < start + 4u64 || sig[end - 1u64] != SIG_DICT_CLOSE {
+                    fail .InvalidSignature { offset: start }
+                }
+                let key_a: u64 = alignment_span(sig, start + 1u64, start + 2u64, .GVariant, depth + 1u8)?
+                let val_a: u64 = alignment_span(sig, start + 2u64, end - 1u64, .GVariant, depth + 1u8)?
+                if key_a > val_a { key_a } else { val_a }
+            },
+            _ => fail .InvalidSignature { offset: start },
+        },
+    }
+}
+
+/// Compute exact alignment (`1`, `2`, `4`, or `8`) for a single complete type
+/// signature in D-Bus or GVariant format (zero heap allocations).
+pub fn alignment(sig: [u8], format: Format) -> u64 fails { WireError } {
+    validate_single_complete_type(sig, format)?
+    alignment_span(sig, 0u64, sig.len(), format, 0u8)?
+}
+
+/// Compute exact alignment of a single complete type already validated as a span.
+/// Also accepts bare `{KV}` dict-entry spans internally.
+pub fn alignment_of_span(sig: [u8], span: ByteSpan, format: Format) -> u64 fails { WireError } {
+    alignment_span(sig, span.start, span.end(), format, 0u8)?
+}
+
+priv fn fixed_size_span(sig: [u8], start: u64, end: u64, depth: u8) -> Option<u64> fails { WireError } {
+    if depth > MAX_CONTAINER_DEPTH {
+        fail .DepthLimitExceeded { max_depth: MAX_CONTAINER_DEPTH }
+    }
+    if start >= end {
+        fail .EmptySignature
+    }
+    let b: u8 = sig[start]
+    match b {
+        121u8 | 98u8 => .Some(1u64),
+        110u8 | 113u8 => .Some(2u64),
+        105u8 | 117u8 | 104u8 => .Some(4u64),
+        120u8 | 116u8 | 100u8 => .Some(8u64),
+        115u8 | 111u8 | 103u8 | 118u8 | 97u8 | 109u8 => .None,
+        40u8 => {
+            if end < start + 2u64 || sig[end - 1u64] != SIG_STRUCT_CLOSE {
+                fail .InvalidSignature { offset: start }
+            }
+            let inner_end: u64 = end - 1u64
+            if start + 1u64 == inner_end {
+                fail .EmptyStruct { offset: start }
+            }
+            let cur: SigCursor = SigCursor { pos: start + 1u64, end: inner_end }
+            let size: u64 = 0u64
+            let max_a: u64 = 1u64
+            loop {
+                let .Some(fspan) = cur.next_complete_type(sig, .GVariant)? else { break }
+                let .Some(fsz) = fixed_size_span(sig, fspan.start, fspan.end(), depth + 1u8)? else {
+                    return .None
+                }
+                let fa: u64 = alignment_span(sig, fspan.start, fspan.end(), .GVariant, depth + 1u8)?
+                if fa > max_a {
+                    max_a = fa
+                }
+                size = align_up(size, fa) + fsz
+            }
+            .Some(align_up(size, max_a))
+        },
+        123u8 => {
+            if end < start + 4u64 || sig[end - 1u64] != SIG_DICT_CLOSE {
+                fail .InvalidSignature { offset: start }
+            }
+            let .Some(ksz) = fixed_size_span(sig, start + 1u64, start + 2u64, depth + 1u8)? else {
+                return .None
+            }
+            let .Some(vsz) = fixed_size_span(sig, start + 2u64, end - 1u64, depth + 1u8)? else {
+                return .None
+            }
+            let ka: u64 = alignment_span(sig, start + 1u64, start + 2u64, .GVariant, depth + 1u8)?
+            let va: u64 = alignment_span(sig, start + 2u64, end - 1u64, .GVariant, depth + 1u8)?
+            let max_a: u64 = if ka > va { ka } else { va }
+            let total: u64 = align_up(ksz, va) + vsz
+            .Some(align_up(total, max_a))
+        },
+        _ => fail .InvalidSignature { offset: start },
+    }
+}
+
+/// Compute exact GVariant fixed byte size for a single complete type signature,
+/// returning `.None` for variable-sized types (`s`, `o`, `g`, `v`, `aT`, `mT`,
+/// or structs/dict-entries containing any variable-sized member).
+pub fn fixed_size(sig: [u8]) -> Option<u64> fails { WireError } {
+    validate_single_complete_type(sig, .GVariant)?
+    fixed_size_span(sig, 0u64, sig.len(), 0u8)?
+}
+
+/// Compute exact GVariant fixed byte size for an already-validated span
+/// (including bare `{KV}` dict-entry spans).
+pub fn fixed_size_of_span(sig: [u8], span: ByteSpan) -> Option<u64> fails { WireError } {
+    fixed_size_span(sig, span.start, span.end(), 0u8)?
+}
+
+/// True if `sig` represents a fixed-size GVariant type.
+pub fn is_fixed_sized(sig: [u8]) -> bool fails { WireError } {
+    fixed_size(sig)?.is_some()
+}
+
+/// Extract `(key_span, val_span)` from a dict signature `a{KV}` or `{KV}` without allocating.
+pub fn dict_kv_spans(sig: [u8], span: ByteSpan) -> (ByteSpan, ByteSpan) fails { WireError } {
+    let s: u64 = span.start
+    let e: u64 = span.end()
+    if s < e && sig[s] == SIG_ARRAY {
+        s += 1u64
+    }
+    if e < s + 4u64 || sig[s] != SIG_DICT_OPEN || sig[e - 1u64] != SIG_DICT_CLOSE {
+        fail .InvalidSignature { offset: s }
+    }
+    let key_span: ByteSpan = ByteSpan { start: s + 1u64, len: 1u64 }
+    let val_span: ByteSpan = ByteSpan { start: s + 2u64, len: (e - 1u64) - (s + 2u64) }
+    (key_span, val_span)
+}
+
+/// Extract the inner fields span of a structure signature `(...)` without allocating.
+pub fn struct_fields_span(sig: [u8], span: ByteSpan) -> ByteSpan fails { WireError } {
+    let s: u64 = span.start
+    let e: u64 = span.end()
+    if e < s + 3u64 || sig[s] != SIG_STRUCT_OPEN || sig[e - 1u64] != SIG_STRUCT_CLOSE {
+        fail .InvalidSignature { offset: s }
+    }
+    ByteSpan { start: s + 1u64, len: e - s - 2u64 }
+}
+
+// ---------------------------------------------------------------------------
+// D-Bus Specification v0.27 Identifier Validators (Zero-Allocation)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+priv fn is_ident_char(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 // '_'
+}
+
+@inline(always)
+priv fn is_bus_char(b: u8) -> bool {
+    is_ident_char(b) || b == 45u8 // '-'
+}
+
+/// Validate a D-Bus Object Path per D-Bus Specification v0.27:
+/// - Starts with `'/'`
+/// - Either `"/"` or `'/'` followed by one or more `'/'`-separated `[A-Za-z0-9_]+` segments
+/// - No empty segments (`"//"`), no trailing `'/'` except root `"/"`
+pub fn validate_object_path(path: [u8]) fails { WireError } {
+    let n: u64 = path.len()
+    if n == 0u64 || path[0u64] != 47u8 {
+        fail .InvalidObjectPath { offset: 0u64 }
+    }
+    if n == 1u64 {
+        return ()
+    }
+    if path[n - 1u64] == 47u8 {
+        fail .InvalidObjectPath { offset: n - 1u64 }
+    }
+    let i: u64 = 1u64
+    let prev_slash: bool = true
+    while i < n {
+        let b: u8 = path[i]
+        if b == 47u8 {
+            if prev_slash {
+                fail .InvalidObjectPath { offset: i }
+            }
+            prev_slash = true
+        } else if is_ident_char(b) {
+            prev_slash = false
+        } else {
+            fail .InvalidObjectPath { offset: i }
+        }
+        i += 1u64
+    }
+}
+
+/// Validate a D-Bus Interface Name per D-Bus Specification v0.27:
+/// - `1..=255` bytes, at least 2 `'.'`-separated non-empty elements
+/// - Each element matches `[A-Za-z_][A-Za-z0-9_]*` (cannot start with digit)
+pub fn validate_interface_name(name: [u8]) fails { WireError } {
+    let n: u64 = name.len()
+    if n == 0u64 || n > MAX_NAME_LEN {
+        fail .InvalidInterfaceName { offset: 0u64 }
+    }
+    let elems: u64 = 0u64
+    let i: u64 = 0u64
+    let elem_start: bool = true
+    while i < n {
+        let b: u8 = name[i]
+        if b == 46u8 {
+            if elem_start {
+                fail .InvalidInterfaceName { offset: i }
+            }
+            elems += 1u64
+            elem_start = true
+        } else if elem_start {
+            if !(is_ascii_alpha(b) || b == 95u8) {
+                fail .InvalidInterfaceName { offset: i }
+            }
+            elem_start = false
+        } else if !is_ident_char(b) {
+            fail .InvalidInterfaceName { offset: i }
+        }
+        i += 1u64
+    }
+    if elem_start || elems < 1u64 {
+        fail .InvalidInterfaceName { offset: n }
+    }
+}
+
+/// Validate a D-Bus Error Name (identical syntax to Interface Name per D-Bus Spec v0.27).
+pub fn validate_error_name(name: [u8]) fails { WireError } {
+    validate_interface_name(name) catch {
+        WireError.InvalidInterfaceName { offset } => fail .InvalidErrorName { offset },
+        e => fail e,
+    }
+}
+
+/// Validate a D-Bus Member Name per D-Bus Specification v0.27:
+/// - `1..=255` bytes, no `'.'`, matches `[A-Za-z_][A-Za-z0-9_]*`
+pub fn validate_member_name(name: [u8]) fails { WireError } {
+    let n: u64 = name.len()
+    if n == 0u64 || n > MAX_NAME_LEN {
+        fail .InvalidMemberName { offset: 0u64 }
+    }
+    let b0: u8 = name[0u64]
+    if !(is_ascii_alpha(b0) || b0 == 95u8) {
+        fail .InvalidMemberName { offset: 0u64 }
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_ident_char(name[i]) {
+            fail .InvalidMemberName { offset: i }
+        }
+        i += 1u64
+    }
+}
+
+/// Validate a D-Bus Bus Name (unique `:1.42` or well-known `org.freedesktop.DBus`)
+/// per D-Bus Specification v0.27.
+pub fn validate_bus_name(name: [u8]) fails { WireError } {
+    let n: u64 = name.len()
+    if n == 0u64 || n > MAX_NAME_LEN {
+        fail .InvalidBusName { offset: 0u64 }
+    }
+    let unique: bool = name[0u64] == 58u8 // ':'
+    let i: u64 = if unique { 1u64 } else { 0u64 }
+    if i >= n {
+        fail .InvalidBusName { offset: i }
+    }
+    let dots: u64 = 0u64
+    let elem_start: bool = true
+    while i < n {
+        let b: u8 = name[i]
+        if b == 46u8 {
+            if elem_start {
+                fail .InvalidBusName { offset: i }
+            }
+            dots += 1u64
+            elem_start = true
+        } else if elem_start {
+            if unique {
+                if !is_bus_char(b) {
+                    fail .InvalidBusName { offset: i }
+                }
+            } else {
+                if !(is_ascii_alpha(b) || b == 95u8 || b == 45u8) {
+                    fail .InvalidBusName { offset: i }
+                }
+            }
+            elem_start = false
+        } else if !is_bus_char(b) {
+            fail .InvalidBusName { offset: i }
+        }
+        i += 1u64
+    }
+    if elem_start || dots < 1u64 {
+        fail .InvalidBusName { offset: n }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned Parsed Signature AST
+// ---------------------------------------------------------------------------
+
+/// Owned parsed representation of a single complete D-Bus or GVariant type signature.
+@derive(Eq, Show)
+pub enum Signature {
+    Byte
+    Bool
+    Int16
+    UInt16
+    Int32
+    UInt32
+    Int64
+    UInt64
+    Double
+    UnixFd
+    String
+    ObjectPath
+    SignatureType
+    Variant
+    Array(Box<Signature>)
+    Dict { pub key: Box<Signature>, pub value: Box<Signature> }
+    Structure(Vec<Signature>)
+    Maybe(Box<Signature>)
+}
+
+priv fn parse_sig_span(sig: [u8], start: u64, end: u64, format: Format, depth: DepthState) -> Signature fails { WireError } {
+    if start >= end {
+        fail .EmptySignature
+    }
+    let b: u8 = sig[start]
+    match b {
+        121u8 => .Byte,
+        98u8 => .Bool,
+        110u8 => .Int16,
+        113u8 => .UInt16,
+        105u8 => .Int32,
+        117u8 => .UInt32,
+        120u8 => .Int64,
+        116u8 => .UInt64,
+        100u8 => .Double,
+        104u8 => .UnixFd,
+        115u8 => .String,
+        111u8 => .ObjectPath,
+        103u8 => .SignatureType,
+        118u8 => .Variant,
+        97u8 => {
+            let nd: DepthState = depth.inc_array()?
+            if start + 1u64 < end && sig[start + 1u64] == SIG_DICT_OPEN {
+                let (ks, vs): (ByteSpan, ByteSpan) = dict_kv_spans(sig, ByteSpan { start, len: end - start })?
+                let k: Signature = parse_sig_span(sig, ks.start, ks.end(), format, nd)?
+                let v: Signature = parse_sig_span(sig, vs.start, vs.end(), format, nd)?
+                .Dict { key: Box.new(move k), value: Box.new(move v) }
+            } else {
+                let child: Signature = parse_sig_span(sig, start + 1u64, end, format, nd)?
+                .Array(Box.new(move child))
+            }
+        },
+        109u8 => {
+            match format {
+                .DBus => fail .MaybeNotAllowedInDbus { offset: start },
+                .GVariant => {
+                    let nd: DepthState = depth.inc_container()?
+                    let child: Signature = parse_sig_span(sig, start + 1u64, end, format, nd)?
+                    .Maybe(Box.new(move child))
+                },
+            }
+        },
+        40u8 => {
+            let nd: DepthState = depth.inc_struct()?
+            let inner: ByteSpan = struct_fields_span(sig, ByteSpan { start, len: end - start })?
+            let cur: SigCursor = SigCursor.from_span(inner)
+            let fields: Vec<Signature> = []
+            loop {
+                let .Some(fspan) = cur.next_complete_type(sig, format)? else { break }
+                let fsig: Signature = parse_sig_span(sig, fspan.start, fspan.end(), format, nd)?
+                fields.push(move fsig)
+            }
+            .Structure(move fields)
+        },
+        _ => fail .InvalidSignature { offset: start },
+    }
+}
+
+/// Parse a validated single complete type signature into an owned `Signature` AST.
+pub fn parse_signature(sig: [u8], format: Format) -> Signature fails { WireError } {
+    validate_single_complete_type(sig, format)?
+    parse_sig_span(sig, 0u64, sig.len(), format, DepthState.zero())?
+}
+
+priv fn Signature.write_into(s: Signature, mut out: std.bytes.Bytes) {
+    match s {
+        .Byte => out.push_byte(SIG_BYTE),
+        .Bool => out.push_byte(SIG_BOOL),
+        .Int16 => out.push_byte(SIG_INT16),
+        .UInt16 => out.push_byte(SIG_UINT16),
+        .Int32 => out.push_byte(SIG_INT32),
+        .UInt32 => out.push_byte(SIG_UINT32),
+        .Int64 => out.push_byte(SIG_INT64),
+        .UInt64 => out.push_byte(SIG_UINT64),
+        .Double => out.push_byte(SIG_DOUBLE),
+        .UnixFd => out.push_byte(SIG_UNIX_FD),
+        .String => out.push_byte(SIG_STRING),
+        .ObjectPath => out.push_byte(SIG_OBJECT_PATH),
+        .SignatureType => out.push_byte(SIG_SIGNATURE),
+        .Variant => out.push_byte(SIG_VARIANT),
+        .Array(child) => {
+            out.push_byte(SIG_ARRAY)
+            child.view().write_into(mut out)
+        },
+        .Dict { key, value } => {
+            out.push_byte(SIG_ARRAY)
+            out.push_byte(SIG_DICT_OPEN)
+            key.view().write_into(mut out)
+            value.view().write_into(mut out)
+            out.push_byte(SIG_DICT_CLOSE)
+        },
+        .Structure(fields) => {
+            out.push_byte(SIG_STRUCT_OPEN)
+            let i: u64 = 0u64
+            while i < fields.len() {
+                fields[i].write_into(mut out)
+                i += 1u64
+            }
+            out.push_byte(SIG_STRUCT_CLOSE)
+        },
+        .Maybe(child) => {
+            out.push_byte(SIG_MAYBE)
+            child.view().write_into(mut out)
+        },
+    }
+}
+
+/// Format an owned `Signature` back into its canonical wire signature string.
+pub fn Signature.format(s: Signature) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    s.write_into(mut b)
+    b.into_str_lossy()
+}

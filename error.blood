@@ -1,0 +1,170 @@
+/// Error taxonomy, wire format / endianness enums, zero-copy `ByteSpan`,
+/// and alignment helpers shared by D-Bus, GVariant, and signature modules.
+///
+/// All core types here are `@derive(Copy, Eq, Show)` and allocate zero heap
+/// memory so streaming readers and `@budget(max_heap_allocs: 0)` proofs remain
+/// strictly allocation-free on both success and failure paths.
+namespace zvariant_dbus
+
+/// Wire serialization format supported by `zvariant_dbus`.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    /// D-Bus Wire Format (Specification v0.27).
+    DBus
+    /// GLib GVariant binary serialization format.
+    GVariant
+}
+
+/// Byte order used for multi-byte numeric primitives on the wire.
+@derive(Copy, Eq, Show)
+pub enum Endian {
+    /// Little-endian (`'l'` = `0x6C` in D-Bus message headers).
+    Little
+    /// Big-endian (`'B'` = `0x42` in D-Bus message headers).
+    Big
+}
+
+/// ASCII `'l'` (`0x6C`) — D-Bus Little-Endian byte order marker.
+pub const ENDIAN_LITTLE_BYTE: u8 = 108u8
+
+/// ASCII `'B'` (`0x42`) — D-Bus Big-Endian byte order marker.
+pub const ENDIAN_BIG_BYTE: u8 = 66u8
+
+@inline(always)
+pub fn Endian.from_wire_byte(raw: u8) -> Endian fails { WireError } {
+    if raw == ENDIAN_LITTLE_BYTE {
+        .Little
+    } else if raw == ENDIAN_BIG_BYTE {
+        .Big
+    } else {
+        fail .InvalidEndian { raw }
+    }
+}
+
+@inline(always)
+pub fn Endian.to_wire_byte(e: Endian) -> u8 {
+    match e {
+        .Little => ENDIAN_LITTLE_BYTE,
+        .Big => ENDIAN_BIG_BYTE,
+    }
+}
+
+/// Zero-copy `[start .. start + len]` window into an external byte buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] from { buf } {
+    buf[s.start..s.start + s.len]
+}
+
+/// Number of padding bytes (`0 .. align - 1`) required to align `pos` to `align`
+/// (where `align` is a power of two: `1`, `2`, `4`, or `8`).
+@inline(always)
+pub fn padding_for(pos: u64, align: u64) -> u64 {
+    if align <= 1u64 {
+        return 0u64
+    }
+    let mask: u64 = align - 1u64
+    let rem: u64 = pos & mask
+    if rem == 0u64 { 0u64 } else { align - rem }
+}
+
+/// Align `pos` upward to the next multiple of `align` (power of two).
+@inline(always)
+pub fn align_up(pos: u64, align: u64) -> u64 {
+    pos + padding_for(pos, align)
+}
+
+/// Comprehensive zero-allocation error taxonomy for signature validation,
+/// D-Bus wire framing/marshaling, and GVariant encoding/decoding.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// Input buffer ended before the required number of bytes were available.
+    UnexpectedEof { offset: u64, needed: u64 }
+    /// Strict padding check encountered a non-zero alignment padding byte.
+    NonZeroPadding { offset: u64, byte: u8 }
+    /// D-Bus boolean value was neither `0` nor `1`.
+    InvalidBool { offset: u64, raw: u32 }
+    /// String payload was not valid UTF-8.
+    InvalidUtf8 { offset: u64 }
+    /// String, object path, or signature payload contained an interior NUL (`0x00`).
+    InteriorNul { offset: u64 }
+    /// Expected terminating NUL byte (`0x00`) was missing or non-zero.
+    MissingNul { offset: u64 }
+    /// D-Bus endianness byte was neither `'l'` (`0x6C`) nor `'B'` (`0x42`).
+    InvalidEndian { raw: u8 }
+    /// D-Bus message type byte was outside `1..=4`.
+    InvalidMessageType { raw: u8 }
+    /// D-Bus protocol major version was not `1`.
+    UnsupportedProtocolVersion { version: u8 }
+    /// D-Bus message header field code was `0` or had a mismatched variant signature.
+    InvalidHeaderField { code: u8 }
+    /// D-Bus message serial was `0` (forbidden by D-Bus Specification v0.27).
+    InvalidSerial
+    /// Type signature syntax was malformed at `offset`.
+    InvalidSignature { offset: u64 }
+    /// Type signature exceeded the D-Bus maximum of 255 bytes.
+    SignatureTooLong { len: u64 }
+    /// Expected a single complete type signature, got empty or multiple types.
+    EmptySignature
+    /// Container nesting exceeded D-Bus limits (32 structs, 32 arrays, 64 total).
+    DepthLimitExceeded { max_depth: u8 }
+    /// Dictionary entry `{KV}` used a non-basic type `K` as key.
+    InvalidDictKey { byte: u8 }
+    /// Dictionary entry `{KV}` appeared outside an immediately enclosing array `a{KV}`.
+    DictOutsideArray { offset: u64 }
+    /// Structure `()` had zero fields (forbidden by D-Bus specification).
+    EmptyStruct { offset: u64 }
+    /// GVariant `Maybe` (`m`) type appeared in a D-Bus format signature or variant.
+    MaybeNotAllowedInDbus { offset: u64 }
+    /// Object path failed D-Bus Specification v0.27 syntax validation.
+    InvalidObjectPath { offset: u64 }
+    /// Bus name failed D-Bus Specification v0.27 syntax validation.
+    InvalidBusName { offset: u64 }
+    /// Interface name failed D-Bus Specification v0.27 syntax validation.
+    InvalidInterfaceName { offset: u64 }
+    /// Member name failed D-Bus Specification v0.27 syntax validation.
+    InvalidMemberName { offset: u64 }
+    /// Error name failed D-Bus Specification v0.27 syntax validation.
+    InvalidErrorName { offset: u64 }
+    /// Array payload exceeded D-Bus maximum of 64 MiB (`67_108_864` bytes).
+    ArrayTooLarge { len: u64, max_len: u64 }
+    /// Message payload exceeded D-Bus maximum of 128 MiB (`134_217_728` bytes).
+    MessageTooLarge { len: u64, max_len: u64 }
+    /// Encoded container or element length did not match expected bounds.
+    LengthMismatch { expected: u64, got: u64 }
+    /// Unconsumed trailing bytes remained after decoding a complete value.
+    TrailingBytes { remaining: u64 }
+    /// GVariant framing offset was out of range or non-monotonic.
+    InvalidFramingOffset { offset: u64, limit: u64 }
+    /// GVariant variant payload lacked the `0x00` separator before its type signature.
+    MissingVariantSeparator { offset: u64 }
+    /// Expected type code `expected` did not match runtime value/signature `got`.
+    SignatureMismatch { expected: u8, got: u8 }
+    /// Runtime `Value` did not match the requested encoding structure or signature.
+    InvalidValueForType
+}

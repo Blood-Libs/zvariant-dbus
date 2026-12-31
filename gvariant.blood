@@ -1,0 +1,1038 @@
+/// GLib GVariant binary serialization codec:
+/// - Minimum-width Little-Endian framing offsets (`1`, `2`, `4`, `8` bytes).
+/// - Zero-allocation streaming cursors (`GVariantArrayIter`, `GVariantDictIter`,
+///   `GVariantStructCursor`, `gv_split_variant`, `gv_unwrap_maybe`) proven
+///   `@budget(max_heap_allocs: 0)` compatible.
+/// - Fixed-size vs. variable-size structs (trailing alignment padding for fixed structs,
+///   reversed framing offsets omitting the last field for variable structs), arrays,
+///   dicts `a{KV}`, variants `[value][\0][signature]`, NUL-terminated strings without
+///   length prefix, and `Maybe` (`mT`) containers.
+/// - Dynamic round-trip `encode_gvariant_value` / `decode_gvariant_value` in both
+///   Little-Endian and Big-Endian byte orders.
+namespace zvariant_dbus
+
+// ---------------------------------------------------------------------------
+// GVariant Framing Offsets (Always Little-Endian per GVariant Spec)
+// ---------------------------------------------------------------------------
+
+/// Framing offset width in bytes (`1`, `2`, `4`, or `8`) for an already-encoded
+/// container of total byte length `encoded_len`.
+@inline(always)
+pub fn framing_offset_size(encoded_len: u64) -> u64 {
+    if encoded_len <= 255u64 {
+        1u64
+    } else if encoded_len <= 65_535u64 {
+        2u64
+    } else if encoded_len <= 4_294_967_295u64 {
+        4u64
+    } else {
+        8u64
+    }
+}
+
+/// Minimum framing offset width (`1`, `2`, `4`, or `8`) for a bare container of
+/// length `bare_len` requiring `num_offsets` appended framing offsets.
+@inline(always)
+pub fn framing_offset_size_for_bare(bare_len: u64, num_offsets: u64) -> u64 {
+    if bare_len + num_offsets <= 255u64 {
+        1u64
+    } else if bare_len + num_offsets * 2u64 <= 65_535u64 {
+        2u64
+    } else if bare_len + num_offsets * 4u64 <= 4_294_967_295u64 {
+        4u64
+    } else {
+        8u64
+    }
+}
+
+/// Read a Little-Endian framing offset of width `1`, `2`, `4`, or `8` bytes at `at`.
+@inline(always)
+pub fn read_framing_offset(buf: [u8], at: u64, width: u64) -> u64 fails { WireError } {
+    if width > buf.len() || at > buf.len() - width {
+        fail .UnexpectedEof { offset: at, needed: width }
+    }
+    match width {
+        1u64 => buf[at].to_u64(),
+        2u64 => std.bytes.load_u16_le(buf, at).to_u64(),
+        4u64 => std.bytes.load_u32_le(buf, at).to_u64(),
+        8u64 => std.bytes.load_u64_le(buf, at),
+        _ => fail .InvalidFramingOffset { offset: at, limit: width },
+    }
+}
+
+/// Append a Little-Endian framing offset of width `1`, `2`, `4`, or `8` bytes to `out`.
+@inline(always)
+pub fn write_framing_offset(mut out: std.bytes.Bytes, offset: u64, width: u64) {
+    match width {
+        1u64 => out.push_byte(offset.to_u8()),
+        2u64 => out.push_u16_le(offset.to_u16()),
+        4u64 => out.push_u32_le(offset.to_u32()),
+        _ => out.push_u64_le(offset),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation GVariant Primitive & Slice Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn gv_check_zero_pad(buf: [u8], start: u64, pad: u64) fails { WireError } {
+    if pad == 0u64 {
+        return ()
+    }
+    if pad > buf.len() || start > buf.len() - pad {
+        fail .UnexpectedEof { offset: start, needed: pad }
+    }
+    let i: u64 = 0u64
+    while i < pad {
+        let b: u8 = buf[start + i]
+        if b != 0u8 {
+            fail .NonZeroPadding { offset: start + i, byte: b }
+        }
+        i += 1u64
+    }
+}
+
+/// Read a GVariant `u8` from an exact 1-byte span `[start..end]`.
+@inline(always)
+pub fn gv_read_u8(buf: [u8], start: u64, end: u64) -> u8 fails { WireError } {
+    if end < start + 1u64 || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    buf[start]
+}
+
+/// Read a GVariant `bool` (1 single byte: `0` -> `false`, non-zero -> `true`).
+@inline(always)
+pub fn gv_read_bool(buf: [u8], start: u64, end: u64) -> bool fails { WireError } {
+    if end < start + 1u64 || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    buf[start] != 0u8
+}
+
+@inline(always)
+pub fn gv_read_u16(buf: [u8], start: u64, end: u64, endian: Endian) -> u16 fails { WireError } {
+    if end < start + 2u64 || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 2u64 }
+    }
+    load_u16_end(buf, start, endian)
+}
+
+@inline(always)
+pub fn gv_read_i16(buf: [u8], start: u64, end: u64, endian: Endian) -> i16 fails { WireError } {
+    gv_read_u16(buf, start, end, endian)?.to_i16()
+}
+
+@inline(always)
+pub fn gv_read_u32(buf: [u8], start: u64, end: u64, endian: Endian) -> u32 fails { WireError } {
+    if end < start + 4u64 || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 4u64 }
+    }
+    load_u32_end(buf, start, endian)
+}
+
+@inline(always)
+pub fn gv_read_i32(buf: [u8], start: u64, end: u64, endian: Endian) -> i32 fails { WireError } {
+    gv_read_u32(buf, start, end, endian)?.to_i32()
+}
+
+@inline(always)
+pub fn gv_read_u64(buf: [u8], start: u64, end: u64, endian: Endian) -> u64 fails { WireError } {
+    if end < start + 8u64 || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 8u64 }
+    }
+    load_u64_end(buf, start, endian)
+}
+
+@inline(always)
+pub fn gv_read_i64(buf: [u8], start: u64, end: u64, endian: Endian) -> i64 fails { WireError } {
+    gv_read_u64(buf, start, end, endian)?.to_i64()
+}
+
+@inline(always)
+pub fn gv_read_f64_bits(buf: [u8], start: u64, end: u64, endian: Endian) -> u64 fails { WireError } {
+    gv_read_u64(buf, start, end, endian)?
+}
+
+@inline(always)
+pub fn gv_read_f64(buf: [u8], start: u64, end: u64, endian: Endian) -> f64 fails { WireError } {
+    std.f64.from_bits(gv_read_u64(buf, start, end, endian)?)
+}
+
+/// Zero-allocation read of a GVariant string (`s`) within `[start..end]`:
+/// strips terminating `0x00`, rejects interior NUL bytes, validates UTF-8.
+pub fn gv_read_str_span(buf: [u8], start: u64, end: u64) -> ByteSpan fails { WireError } {
+    if end < start || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    let slen: u64 = end - start
+    if slen == 0u64 {
+        fail .MissingNul { offset: start }
+    }
+    if buf[end - 1u64] != 0u8 {
+        fail .MissingNul { offset: end - 1u64 }
+    }
+    let content_len: u64 = slen - 1u64
+    check_no_interior_nul(buf, start, content_len)?
+    std.bytes.validate_utf8(buf[start..start + content_len]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: start },
+    }
+    ByteSpan { start, len: content_len }
+}
+
+/// Zero-allocation read of a GVariant Object Path (`o`) within `[start..end]`.
+pub fn gv_read_object_path_span(buf: [u8], start: u64, end: u64) -> ByteSpan fails { WireError } {
+    let sp: ByteSpan = gv_read_str_span(buf, start, end)?
+    validate_object_path(sp.slice(buf))?
+    sp
+}
+
+/// Zero-allocation read of a GVariant Signature (`g`) within `[start..end]`.
+pub fn gv_read_signature_span(buf: [u8], start: u64, end: u64) -> ByteSpan fails { WireError } {
+    let sp: ByteSpan = gv_read_str_span(buf, start, end)?
+    validate_gvariant_signature(sp.slice(buf))?
+    sp
+}
+
+/// Zero-allocation split of a GVariant `Variant` (`[value][\0][signature]`) within `[start..end]`.
+/// Returns `(value_span, sig_span)` after validating `sig_span` as a single complete GVariant type.
+pub fn gv_split_variant(buf: [u8], start: u64, end: u64) -> (ByteSpan, ByteSpan) fails { WireError } {
+    if end < start + 2u64 || end > buf.len() {
+        fail .MissingVariantSeparator { offset: start }
+    }
+    // Scan backwards from `end - 1` down to `start` for the `0x00` separator byte.
+    // Note: signature cannot be empty so `sep` must be strictly `< end - 1`.
+    let i: u64 = end - 1u64
+    let found: bool = false
+    let sep: u64 = start
+    while i > start {
+        i -= 1u64
+        if buf[i] == 0u8 {
+            sep = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail .MissingVariantSeparator { offset: start }
+    }
+    let sig_start: u64 = sep + 1u64
+    let sig_len: u64 = end - sig_start
+    validate_single_complete_type(buf[sig_start..end], .GVariant)?
+    (ByteSpan { start, len: sep - start }, ByteSpan { start: sig_start, len: sig_len })
+}
+
+/// Zero-allocation unwrap of a GVariant `Maybe` (`mT`) within `[start..end]`:
+/// - empty `[start..end]` -> `.None` (`Nothing`)
+/// - non-empty fixed-size `T` -> `.Some(ByteSpan { start, len: end - start })`
+/// - non-empty variable-size `T` -> requires trailing `0x00`, returns `.Some(start..end - 1)`
+pub fn gv_unwrap_maybe(buf: [u8], start: u64, end: u64, child_fixed: bool) -> Option<ByteSpan> fails { WireError } {
+    if end < start || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    if start == end {
+        return .None
+    }
+    if child_fixed {
+        .Some(ByteSpan { start, len: end - start })
+    } else {
+        if buf[end - 1u64] != 0u8 {
+            fail .MissingNul { offset: end - 1u64 }
+        }
+        .Some(ByteSpan { start, len: end - start - 1u64 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation Streaming GVariant Containers (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation iterator over a GVariant array (`aT`) — handles both
+/// fixed-size elements (constant stride, no framing offsets) and variable-size
+/// elements (reads framing offsets table directly in-place with 0 heap allocs).
+@derive(Copy, Eq, Show)
+pub struct GVariantArrayIter {
+    pub data_start: u64
+    pub data_end: u64
+    pub elem_pos: u64
+    pub table_pos: u64
+    pub table_end: u64
+    pub base: u64
+    pub fixed_stride: u32
+    pub elem_align: u8
+    pub offset_width: u8
+}
+
+/// Create a zero-allocation GVariant iterator over a fixed-size array `buf[start..end]`.
+pub fn GVariantArrayIter.fixed(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    stride: u64,
+    elem_align: u64,
+    base: u64,
+) -> GVariantArrayIter fails { WireError } {
+    if end < start || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    let total: u64 = end - start
+    if stride == 0u64 || stride > 0xFFFF_FFFFu64 || (total % stride) != 0u64 {
+        fail .LengthMismatch { expected: stride, got: total }
+    }
+    GVariantArrayIter {
+        data_start: start,
+        data_end: end,
+        elem_pos: start,
+        table_pos: end,
+        table_end: end,
+        base,
+        fixed_stride: stride.to_u32(),
+        elem_align: elem_align.to_u8(),
+        offset_width: 0u8,
+    }
+}
+
+/// Create a zero-allocation GVariant iterator over a variable-size array `buf[start..end]`.
+pub fn GVariantArrayIter.variable(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    elem_align: u64,
+    base: u64,
+) -> GVariantArrayIter fails { WireError } {
+    if end < start || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    let total: u64 = end - start
+    if total == 0u64 {
+        return GVariantArrayIter {
+            data_start: start,
+            data_end: start,
+            elem_pos: start,
+            table_pos: start,
+            table_end: start,
+            base,
+            fixed_stride: 0u32,
+            elem_align: elem_align.to_u8(),
+            offset_width: 1u8,
+        }
+    }
+    let w: u64 = framing_offset_size(total)
+    if total < w {
+        fail .InvalidFramingOffset { offset: total, limit: w }
+    }
+    let last_off: u64 = read_framing_offset(buf, end - w, w)?
+    if last_off > total - w {
+        fail .InvalidFramingOffset { offset: last_off, limit: total - w }
+    }
+    let offsets_bytes: u64 = total - last_off
+    if (offsets_bytes % w) != 0u64 {
+        fail .InvalidFramingOffset { offset: last_off, limit: total }
+    }
+    let data_end: u64 = start + last_off
+    GVariantArrayIter {
+        data_start: start,
+        data_end,
+        elem_pos: start,
+        table_pos: data_end,
+        table_end: end,
+        base,
+        fixed_stride: 0u32,
+        elem_align: elem_align.to_u8(),
+        offset_width: w.to_u8(),
+    }
+}
+
+/// Number of elements remaining in this GVariant array iterator.
+@inline(always)
+pub fn GVariantArrayIter.remaining_count(it: GVariantArrayIter) -> u64 {
+    if it.fixed_stride > 0u32 {
+        (it.data_end - it.elem_pos) / it.fixed_stride.to_u64()
+    } else if it.offset_width == 0u8 {
+        0u64
+    } else {
+        (it.table_end - it.table_pos) / it.offset_width.to_u64()
+    }
+}
+
+/// Yield the next element's aligned `ByteSpan` (validating inter-element zero padding
+/// and monotonic framing offsets with zero heap allocations).
+pub fn GVariantArrayIter.next(mut it: GVariantArrayIter, buf: [u8]) -> Option<ByteSpan> fails { WireError } {
+    if it.fixed_stride > 0u32 {
+        if it.elem_pos >= it.data_end {
+            return .None
+        }
+        let s: u64 = it.elem_pos
+        let stride: u64 = it.fixed_stride.to_u64()
+        it.elem_pos = s + stride
+        return .Some(ByteSpan { start: s, len: stride })
+    }
+    if it.table_pos >= it.table_end {
+        return .None
+    }
+    // Align current element start to `elem_align` (strict zero-padding check)
+    let pad: u64 = padding_for(it.base + it.elem_pos, it.elem_align.to_u64())
+    let ow: u64 = it.offset_width.to_u64()
+    let elem_end_rel: u64 = read_framing_offset(buf, it.table_pos, ow)?
+    it.table_pos += ow
+    let elem_end: u64 = it.data_start + elem_end_rel
+    if elem_end > it.data_end || it.elem_pos + pad > elem_end {
+        fail .InvalidFramingOffset { offset: elem_end_rel, limit: it.data_end - it.data_start }
+    }
+    gv_check_zero_pad(buf, it.elem_pos, pad)?
+    let elem_start: u64 = it.elem_pos + pad
+    it.elem_pos = elem_end
+    .Some(ByteSpan { start: elem_start, len: elem_end - elem_start })
+}
+
+/// Zero-allocation cursor for stepping sequentially through fields of a GVariant
+/// struct `buf[start..end]` (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct GVariantStructCursor {
+    pub start: u64
+    pub pos: u64
+    pub tail_end: u64
+    pub total_end: u64
+    pub offset_width: u64
+    pub endian: Endian
+    pub base: u64
+}
+
+/// Create a `GVariantStructCursor` over an already-aligned struct slice `buf[start..end]`.
+@inline(always)
+pub fn GVariantStructCursor.new(
+    start: u64,
+    end: u64,
+    endian: Endian,
+    base: u64,
+) -> GVariantStructCursor fails { WireError } {
+    if end < start {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    GVariantStructCursor {
+        start,
+        pos: start,
+        tail_end: end,
+        total_end: end,
+        offset_width: framing_offset_size(end - start),
+        endian,
+        base,
+    }
+}
+
+/// Align `c.pos` up to `align` within `[c.pos..c.tail_end]` (strict zero padding).
+@inline(always)
+pub fn GVariantStructCursor.align(mut c: GVariantStructCursor, buf: [u8], align: u64) fails { WireError } {
+    let pad: u64 = padding_for(c.base + c.pos, align)
+    if pad == 0u64 {
+        return ()
+    }
+    if c.pos + pad > c.tail_end {
+        fail .UnexpectedEof { offset: c.pos, needed: pad }
+    }
+    gv_check_zero_pad(buf, c.pos, pad)?
+    c.pos += pad
+}
+
+/// Read the `ByteSpan` of a fixed-size field (`align`, `size`) inside the struct.
+@inline(always)
+pub fn GVariantStructCursor.next_fixed_span(
+    mut c: GVariantStructCursor,
+    buf: [u8],
+    align: u64,
+    size: u64,
+) -> ByteSpan fails { WireError } {
+    c.align(buf, align)?
+    if size > c.tail_end - c.pos {
+        fail .UnexpectedEof { offset: c.pos, needed: size }
+    }
+    let s: u64 = c.pos
+    c.pos = s + size
+    ByteSpan { start: s, len: size }
+}
+
+/// Read the `ByteSpan` of a variable-size field (`align`, `is_last`) inside the struct.
+/// When `!is_last`, pops one Little-Endian framing offset from `c.tail_end`.
+pub fn GVariantStructCursor.next_var_span(
+    mut c: GVariantStructCursor,
+    buf: [u8],
+    align: u64,
+    is_last: bool,
+) -> ByteSpan fails { WireError } {
+    c.align(buf, align)?
+    if is_last {
+        let s: u64 = c.pos
+        c.pos = c.tail_end
+        return ByteSpan { start: s, len: c.tail_end - s }
+    }
+    let w: u64 = c.offset_width
+    if c.tail_end < c.start + w {
+        fail .InvalidFramingOffset { offset: c.tail_end, limit: w }
+    }
+    let off_pos: u64 = c.tail_end - w
+    let rel_end: u64 = read_framing_offset(buf, off_pos, w)?
+    c.tail_end = off_pos
+    let field_end: u64 = c.start + rel_end
+    if field_end < c.pos || field_end > c.tail_end {
+        fail .InvalidFramingOffset { offset: rel_end, limit: c.tail_end - c.start }
+    }
+    let s: u64 = c.pos
+    c.pos = field_end
+    ByteSpan { start: s, len: field_end - s }
+}
+
+/// Verify end of a fixed-size GVariant struct (checking trailing padding to `struct_align`).
+pub fn GVariantStructCursor.finish_fixed(
+    mut c: GVariantStructCursor,
+    buf: [u8],
+    struct_align: u64,
+) fails { WireError } {
+    c.align(buf, struct_align)?
+    if c.pos != c.tail_end {
+        fail .LengthMismatch { expected: c.tail_end, got: c.pos }
+    }
+}
+
+/// Verify end of a variable-size GVariant struct (no trailing padding before framing offsets).
+pub fn GVariantStructCursor.finish_var(c: GVariantStructCursor) fails { WireError } {
+    if c.pos != c.tail_end {
+        fail .LengthMismatch { expected: c.tail_end, got: c.pos }
+    }
+}
+
+// Convenience typed field readers on `GVariantStructCursor` (zero-alloc)
+@inline(always)
+pub fn GVariantStructCursor.read_u8(mut c: GVariantStructCursor, buf: [u8]) -> u8 fails { WireError } {
+    let sp: ByteSpan = c.next_fixed_span(buf, 1u64, 1u64)?
+    buf[sp.start]
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_bool(mut c: GVariantStructCursor, buf: [u8]) -> bool fails { WireError } {
+    let sp: ByteSpan = c.next_fixed_span(buf, 1u64, 1u64)?
+    buf[sp.start] != 0u8
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_u16(mut c: GVariantStructCursor, buf: [u8]) -> u16 fails { WireError } {
+    let sp: ByteSpan = c.next_fixed_span(buf, 2u64, 2u64)?
+    load_u16_end(buf, sp.start, c.endian)
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_i16(mut c: GVariantStructCursor, buf: [u8]) -> i16 fails { WireError } {
+    c.read_u16(buf)?.to_i16()
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_u32(mut c: GVariantStructCursor, buf: [u8]) -> u32 fails { WireError } {
+    let sp: ByteSpan = c.next_fixed_span(buf, 4u64, 4u64)?
+    load_u32_end(buf, sp.start, c.endian)
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_i32(mut c: GVariantStructCursor, buf: [u8]) -> i32 fails { WireError } {
+    c.read_u32(buf)?.to_i32()
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_u64(mut c: GVariantStructCursor, buf: [u8]) -> u64 fails { WireError } {
+    let sp: ByteSpan = c.next_fixed_span(buf, 8u64, 8u64)?
+    load_u64_end(buf, sp.start, c.endian)
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_i64(mut c: GVariantStructCursor, buf: [u8]) -> i64 fails { WireError } {
+    c.read_u64(buf)?.to_i64()
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_f64_bits(mut c: GVariantStructCursor, buf: [u8]) -> u64 fails { WireError } {
+    c.read_u64(buf)?
+}
+
+@inline(always)
+pub fn GVariantStructCursor.read_f64(mut c: GVariantStructCursor, buf: [u8]) -> f64 fails { WireError } {
+    std.f64.from_bits(c.read_u64(buf)?)
+}
+
+/// Split a single GVariant dict entry `buf[entry.start..entry.end()]` into `(key_span, val_span)`
+/// with zero heap allocations. Handles fixed-size keys, variable-size keys (1 key framing offset),
+/// and alignment padding between key and value (plus trailing alignment padding when both are fixed).
+pub fn gv_split_dict_entry(
+    buf: [u8],
+    entry: ByteSpan,
+    key_fixed_size: Option<u64>,
+    val_align: u64,
+    val_fixed_size: Option<u64>,
+    entry_align: u64,
+    base: u64,
+) -> (ByteSpan, ByteSpan) fails { WireError } {
+    let s: u64 = entry.start
+    let e: u64 = entry.end()
+    match key_fixed_size {
+        .Some(ksz) => {
+            if ksz > entry.len {
+                fail .UnexpectedEof { offset: s, needed: ksz }
+            }
+            let key_span: ByteSpan = ByteSpan { start: s, len: ksz }
+            let after_key: u64 = s + ksz
+            let vpad: u64 = padding_for(base + after_key, val_align)
+            if after_key + vpad > e {
+                fail .UnexpectedEof { offset: after_key, needed: vpad }
+            }
+            gv_check_zero_pad(buf, after_key, vpad)?
+            let vstart: u64 = after_key + vpad
+            match val_fixed_size {
+                .Some(vsz) => {
+                    if vstart + vsz > e {
+                        fail .UnexpectedEof { offset: vstart, needed: vsz }
+                    }
+                    let vend: u64 = vstart + vsz
+                    let tpad: u64 = padding_for(base + vend, entry_align)
+                    if vend + tpad != e {
+                        fail .LengthMismatch { expected: vend + tpad, got: e }
+                    }
+                    gv_check_zero_pad(buf, vend, tpad)?
+                    (key_span, ByteSpan { start: vstart, len: vsz })
+                },
+                .None => (key_span, ByteSpan { start: vstart, len: e - vstart }),
+            }
+        },
+        .None => {
+            let w: u64 = framing_offset_size(entry.len)
+            if entry.len < w {
+                fail .InvalidFramingOffset { offset: entry.len, limit: w }
+            }
+            let off_pos: u64 = e - w
+            let key_end_rel: u64 = read_framing_offset(buf, off_pos, w)?
+            if key_end_rel > off_pos - s {
+                fail .InvalidFramingOffset { offset: key_end_rel, limit: off_pos - s }
+            }
+            let key_span: ByteSpan = ByteSpan { start: s, len: key_end_rel }
+            let after_key: u64 = s + key_end_rel
+            let vpad: u64 = padding_for(base + after_key, val_align)
+            if after_key + vpad > off_pos {
+                fail .UnexpectedEof { offset: after_key, needed: vpad }
+            }
+            gv_check_zero_pad(buf, after_key, vpad)?
+            let vstart: u64 = after_key + vpad
+            (key_span, ByteSpan { start: vstart, len: off_pos - vstart })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic GVariant Value Decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_gv_value_span(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    sig: [u8],
+    span: ByteSpan,
+    endian: Endian,
+    base: u64,
+    depth: DepthState,
+) -> Value fails { WireError } {
+    if span.len == 0u64 {
+        fail .EmptySignature
+    }
+    if end < start || end > buf.len() {
+        fail .UnexpectedEof { offset: start, needed: 1u64 }
+    }
+    let b: u8 = sig[span.start]
+    match b {
+        121u8 => {
+            if end - start != 1u64 { fail .LengthMismatch { expected: 1u64, got: end - start } }
+            .U8(buf[start])
+        },
+        98u8 => {
+            if end - start != 1u64 { fail .LengthMismatch { expected: 1u64, got: end - start } }
+            .Bool(buf[start] != 0u8)
+        },
+        110u8 => {
+            if end - start != 2u64 { fail .LengthMismatch { expected: 2u64, got: end - start } }
+            .I16(gv_read_i16(buf, start, end, endian)?)
+        },
+        113u8 => {
+            if end - start != 2u64 { fail .LengthMismatch { expected: 2u64, got: end - start } }
+            .U16(gv_read_u16(buf, start, end, endian)?)
+        },
+        105u8 => {
+            if end - start != 4u64 { fail .LengthMismatch { expected: 4u64, got: end - start } }
+            .I32(gv_read_i32(buf, start, end, endian)?)
+        },
+        117u8 => {
+            if end - start != 4u64 { fail .LengthMismatch { expected: 4u64, got: end - start } }
+            .U32(gv_read_u32(buf, start, end, endian)?)
+        },
+        120u8 => {
+            if end - start != 8u64 { fail .LengthMismatch { expected: 8u64, got: end - start } }
+            .I64(gv_read_i64(buf, start, end, endian)?)
+        },
+        116u8 => {
+            if end - start != 8u64 { fail .LengthMismatch { expected: 8u64, got: end - start } }
+            .U64(gv_read_u64(buf, start, end, endian)?)
+        },
+        100u8 => {
+            if end - start != 8u64 { fail .LengthMismatch { expected: 8u64, got: end - start } }
+            .F64Bits(gv_read_f64_bits(buf, start, end, endian)?)
+        },
+        104u8 => {
+            if end - start != 4u64 { fail .LengthMismatch { expected: 4u64, got: end - start } }
+            .UnixFd(gv_read_u32(buf, start, end, endian)?)
+        },
+        115u8 => {
+            let sp: ByteSpan = gv_read_str_span(buf, start, end)?
+            .Str(bytes_to_str(sp.slice(buf), sp.start)?)
+        },
+        111u8 => {
+            let sp: ByteSpan = gv_read_object_path_span(buf, start, end)?
+            .ObjectPath(bytes_to_str(sp.slice(buf), sp.start)?)
+        },
+        103u8 => {
+            let sp: ByteSpan = gv_read_signature_span(buf, start, end)?
+            .Signature(bytes_to_str(sp.slice(buf), sp.start)?)
+        },
+        118u8 => {
+            let nd: DepthState = depth.inc_container()?
+            let (val_sp, sig_sp): (ByteSpan, ByteSpan) = gv_split_variant(buf, start, end)?
+            let vsig_str: str = bytes_to_str(sig_sp.slice(buf), sig_sp.start)?
+            let inner: Value = decode_gv_value_span(buf, val_sp.start, val_sp.end(), buf, sig_sp, endian, base, nd)?
+            .Variant { sig: move vsig_str, value: Box.new(move inner) }
+        },
+        109u8 => {
+            let nd: DepthState = depth.inc_container()?
+            let cspan: ByteSpan = ByteSpan { start: span.start + 1u64, len: span.len - 1u64 }
+            let child_fixed: bool = fixed_size_of_span(sig, cspan)?.is_some()
+            let csig_str: str = bytes_to_str(cspan.slice(sig), cspan.start)?
+            match gv_unwrap_maybe(buf, start, end, child_fixed)? {
+                .None => .Maybe { elem_sig: move csig_str, value: .None },
+                .Some(inner_sp) => {
+                    let inner: Value = decode_gv_value_span(buf, inner_sp.start, inner_sp.end(), sig, cspan, endian, base, nd)?
+                    .Maybe { elem_sig: move csig_str, value: .Some(Box.new(move inner)) }
+                },
+            }
+        },
+        97u8 => {
+            let nd: DepthState = depth.inc_array()?
+            if span.len >= 4u64 && sig[span.start + 1u64] == SIG_DICT_OPEN {
+                let (kspan, vspan): (ByteSpan, ByteSpan) = dict_kv_spans(sig, span)?
+                let entry_span: ByteSpan = ByteSpan { start: span.start + 1u64, len: span.len - 1u64 }
+                let ealign: u64 = alignment_of_span(sig, entry_span, .GVariant)?
+                let kfsz: Option<u64> = fixed_size_of_span(sig, kspan)?
+                let vfsz: Option<u64> = fixed_size_of_span(sig, vspan)?
+                let valign: u64 = alignment_of_span(sig, vspan, .GVariant)?
+                let entry_fsz: Option<u64> = fixed_size_of_span(sig, entry_span)?
+                let it: GVariantArrayIter = match entry_fsz {
+                    .Some(stride) => GVariantArrayIter.fixed(buf, start, end, stride, ealign, base)?,
+                    .None => GVariantArrayIter.variable(buf, start, end, ealign, base)?,
+                }
+                let entries: Vec<DictEntry> = []
+                loop {
+                    let .Some(esp) = it.next(buf)? else { break }
+                    let (ksp, vsp): (ByteSpan, ByteSpan) = gv_split_dict_entry(
+                        buf, esp, kfsz, valign, vfsz, ealign, base,
+                    )?
+                    let kv: Value = decode_gv_value_span(buf, ksp.start, ksp.end(), sig, kspan, endian, base, nd)?
+                    let vv: Value = decode_gv_value_span(buf, vsp.start, vsp.end(), sig, vspan, endian, base, nd)?
+                    entries.push(DictEntry { key: move kv, value: move vv })
+                }
+                let ks: str = bytes_to_str(kspan.slice(sig), kspan.start)?
+                let vs: str = bytes_to_str(vspan.slice(sig), vspan.start)?
+                .Dict { key_sig: move ks, val_sig: move vs, entries: move entries }
+            } else {
+                let espan: ByteSpan = ByteSpan { start: span.start + 1u64, len: span.len - 1u64 }
+                let ealign: u64 = alignment_of_span(sig, espan, .GVariant)?
+                let efsz: Option<u64> = fixed_size_of_span(sig, espan)?
+                let it: GVariantArrayIter = match efsz {
+                    .Some(stride) => GVariantArrayIter.fixed(buf, start, end, stride, ealign, base)?,
+                    .None => GVariantArrayIter.variable(buf, start, end, ealign, base)?,
+                }
+                let items: Vec<Value> = []
+                loop {
+                    let .Some(esp) = it.next(buf)? else { break }
+                    let ev: Value = decode_gv_value_span(buf, esp.start, esp.end(), sig, espan, endian, base, nd)?
+                    items.push(move ev)
+                }
+                let es: str = bytes_to_str(espan.slice(sig), espan.start)?
+                .Array { elem_sig: move es, items: move items }
+            }
+        },
+        40u8 => {
+            let nd: DepthState = depth.inc_struct()?
+            let inner: ByteSpan = struct_fields_span(sig, span)?
+            let is_fixed: bool = fixed_size_of_span(sig, span)?.is_some()
+            let salign: u64 = alignment_of_span(sig, span, .GVariant)?
+            let sc: GVariantStructCursor = GVariantStructCursor.new(start, end, endian, base)?
+            let cur: SigCursor = SigCursor.from_span(inner)
+            let fields: Vec<Value> = []
+            loop {
+                let .Some(fspan) = cur.next_complete_type(sig, .GVariant)? else { break }
+                let is_last: bool = cur.is_empty()
+                let fa: u64 = alignment_of_span(sig, fspan, .GVariant)?
+                let fsp: ByteSpan = match fixed_size_of_span(sig, fspan)? {
+                    .Some(fsz) => sc.next_fixed_span(buf, fa, fsz)?,
+                    .None => sc.next_var_span(buf, fa, is_last)?,
+                }
+                let fv: Value = decode_gv_value_span(buf, fsp.start, fsp.end(), sig, fspan, endian, base, nd)?
+                fields.push(move fv)
+            }
+            if is_fixed {
+                sc.finish_fixed(buf, salign)?
+            } else {
+                sc.finish_var()?
+            }
+            .Struct(move fields)
+        },
+        _ => fail .InvalidSignature { offset: span.start },
+    }
+}
+
+/// Decode a complete GVariant `Value` from `buf` guided by single complete type `sig`.
+pub fn decode_gvariant_value(buf: [u8], sig: [u8], endian: Endian) -> Value fails { WireError } {
+    validate_single_complete_type(sig, .GVariant)?
+    decode_gv_value_span(buf, 0u64, buf.len(), sig, ByteSpan.new(0u64, sig.len()), endian, 0u64, DepthState.zero())?
+}
+
+// ---------------------------------------------------------------------------
+// GVariant Encoder
+// ---------------------------------------------------------------------------
+
+priv fn gv_push_pad(mut out: std.bytes.Bytes, base: u64, align: u64) {
+    let p: u64 = padding_for(base + out.len(), align)
+    let i: u64 = 0u64
+    while i < p {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn encode_gv_value_depth(
+    mut out: std.bytes.Bytes,
+    val: Value,
+    endian: Endian,
+    base: u64,
+    depth: DepthState,
+) fails { WireError } {
+    match val {
+        .U8(v) => out.push_byte(v),
+        .Bool(v) => out.push_byte(if v { 1u8 } else { 0u8 }),
+        .I16(v) => {
+            gv_push_pad(mut out, base, 2u64)
+            push_u16_end(mut out, v.to_u16(), endian)
+        },
+        .U16(v) => {
+            gv_push_pad(mut out, base, 2u64)
+            push_u16_end(mut out, v, endian)
+        },
+        .I32(v) => {
+            gv_push_pad(mut out, base, 4u64)
+            push_u32_end(mut out, v.to_u32(), endian)
+        },
+        .U32(v) => {
+            gv_push_pad(mut out, base, 4u64)
+            push_u32_end(mut out, v, endian)
+        },
+        .I64(v) => {
+            gv_push_pad(mut out, base, 8u64)
+            push_u64_end(mut out, v.to_u64(), endian)
+        },
+        .U64(v) => {
+            gv_push_pad(mut out, base, 8u64)
+            push_u64_end(mut out, v, endian)
+        },
+        .F64Bits(bits) => {
+            gv_push_pad(mut out, base, 8u64)
+            push_u64_end(mut out, bits, endian)
+        },
+        .UnixFd(fd) => {
+            gv_push_pad(mut out, base, 4u64)
+            push_u32_end(mut out, fd, endian)
+        },
+        .Str(s) => {
+            check_no_interior_nul(s, 0u64, s.len())?
+            std.bytes.validate_utf8(s) catch {
+                std.Malformed { .. } => fail .InvalidUtf8 { offset: 0u64 },
+            }
+            out.push_str(s)
+            out.push_byte(0u8)
+        },
+        .ObjectPath(o) => {
+            validate_object_path(o)?
+            out.push_str(o)
+            out.push_byte(0u8)
+        },
+        .Signature(g) => {
+            validate_gvariant_signature(g)?
+            out.push_str(g)
+            out.push_byte(0u8)
+        },
+        .Variant { sig, value } => {
+            validate_single_complete_type(sig, .GVariant)?
+            let nd: DepthState = depth.inc_container()?
+            gv_push_pad(mut out, base, 8u64)
+            encode_gv_value_depth(mut out, value.view(), endian, base, nd)?
+            out.push_byte(0u8)
+            out.push_str(sig)
+        },
+        .Maybe { elem_sig, value } => {
+            validate_single_complete_type(elem_sig, .GVariant)?
+            let nd: DepthState = depth.inc_container()?
+            let ea: u64 = alignment(elem_sig, .GVariant)?
+            let is_fixed: bool = is_fixed_sized(elem_sig)?
+            gv_push_pad(mut out, base, ea)
+            match value {
+                .None => {},
+                .Some(inner) => {
+                    encode_gv_value_depth(mut out, inner.view(), endian, base, nd)?
+                    if !is_fixed {
+                        out.push_byte(0u8)
+                    }
+                },
+            }
+        },
+        .Array { elem_sig, items } => {
+            validate_single_complete_type(elem_sig, .GVariant)?
+            let nd: DepthState = depth.inc_array()?
+            let ea: u64 = alignment(elem_sig, .GVariant)?
+            let is_fixed: bool = is_fixed_sized(elem_sig)?
+            gv_push_pad(mut out, base, ea)
+            if items.len() == 0u64 {
+                return ()
+            }
+            let arr_start: u64 = out.len()
+            let offsets: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                gv_push_pad(mut out, base, ea)
+                encode_gv_value_depth(mut out, items[i], endian, base, nd)?
+                if !is_fixed {
+                    offsets.push(out.len() - arr_start)
+                }
+                i += 1u64
+            }
+            if !is_fixed {
+                let bare_len: u64 = out.len() - arr_start
+                let w: u64 = framing_offset_size_for_bare(bare_len, offsets.len())
+                let oi: u64 = 0u64
+                while oi < offsets.len() {
+                    write_framing_offset(mut out, offsets[oi], w)
+                    oi += 1u64
+                }
+            }
+        },
+        .Dict { key_sig, val_sig, entries } => {
+            if key_sig.len() != 1u64 || !is_basic_type(key_sig.byte(0u64)) {
+                fail .InvalidDictKey { byte: if key_sig.len() > 0u64 { key_sig.byte(0u64) } else { 0u8 } }
+            }
+            validate_single_complete_type(val_sig, .GVariant)?
+            let nd: DepthState = depth.inc_array()?
+            let ka: u64 = alignment(key_sig, .GVariant)?
+            let va: u64 = alignment(val_sig, .GVariant)?
+            let ea: u64 = if ka > va { ka } else { va }
+            let key_fixed: bool = is_fixed_sized(key_sig)?
+            let val_fixed: bool = is_fixed_sized(val_sig)?
+            let entry_fixed: bool = key_fixed && val_fixed
+            gv_push_pad(mut out, base, ea)
+            if entries.len() == 0u64 {
+                return ()
+            }
+            let arr_start: u64 = out.len()
+            let arr_offsets: Vec<u64> = []
+            let i: u64 = 0u64
+            while i < entries.len() {
+                gv_push_pad(mut out, base, ea)
+                let entry_start: u64 = out.len()
+                encode_gv_value_depth(mut out, entries[i].key, endian, base, nd)?
+                let key_end_rel: u64 = out.len() - entry_start
+                gv_push_pad(mut out, base, va)
+                encode_gv_value_depth(mut out, entries[i].value, endian, base, nd)?
+                if entry_fixed {
+                    gv_push_pad(mut out, base, ea)
+                } else if !key_fixed {
+                    let entry_bare: u64 = out.len() - entry_start
+                    let kw: u64 = framing_offset_size_for_bare(entry_bare, 1u64)
+                    write_framing_offset(mut out, key_end_rel, kw)
+                }
+                if !entry_fixed {
+                    arr_offsets.push(out.len() - arr_start)
+                }
+                i += 1u64
+            }
+            if !entry_fixed {
+                let bare_len: u64 = out.len() - arr_start
+                let w: u64 = framing_offset_size_for_bare(bare_len, arr_offsets.len())
+                let oi: u64 = 0u64
+                while oi < arr_offsets.len() {
+                    write_framing_offset(mut out, arr_offsets[oi], w)
+                    oi += 1u64
+                }
+            }
+        },
+        .Struct(fields) => {
+            if fields.len() == 0u64 {
+                fail .EmptyStruct { offset: 0u64 }
+            }
+            let nd: DepthState = depth.inc_struct()?
+            // Compute struct alignment and whether all fields are fixed-size
+            let max_a: u64 = 1u64
+            let all_fixed: bool = true
+            let fi: u64 = 0u64
+            while fi < fields.len() {
+                let fsig: str = fields[fi].signature()
+                let fa: u64 = alignment(fsig, .GVariant)?
+                if fa > max_a {
+                    max_a = fa
+                }
+                if !is_fixed_sized(fsig)? {
+                    all_fixed = false
+                }
+                fi += 1u64
+            }
+            gv_push_pad(mut out, base, max_a)
+            let s_start: u64 = out.len()
+            let var_offsets: Vec<u64> = []
+            let n: u64 = fields.len()
+            let idx: u64 = 0u64
+            while idx < n {
+                let fsig: str = fields[idx].signature()
+                let fa: u64 = alignment(fsig, .GVariant)?
+                let ffixed: bool = is_fixed_sized(fsig)?
+                gv_push_pad(mut out, base, fa)
+                encode_gv_value_depth(mut out, fields[idx], endian, base, nd)?
+                if !ffixed && idx + 1u64 < n {
+                    var_offsets.push(out.len() - s_start)
+                }
+                idx += 1u64
+            }
+            if all_fixed {
+                gv_push_pad(mut out, base, max_a)
+            } else if var_offsets.len() > 0u64 {
+                let bare_len: u64 = out.len() - s_start
+                let w: u64 = framing_offset_size_for_bare(bare_len, var_offsets.len())
+                // Struct framing offsets are written in REVERSE field order per GVariant spec
+                let k: u64 = var_offsets.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    write_framing_offset(mut out, var_offsets[k], w)
+                }
+            }
+        },
+    }
+}
+
+/// Encode a dynamic `Value` into `out` in GVariant format.
+pub fn encode_gvariant_into(mut out: std.bytes.Bytes, val: Value, endian: Endian) fails { WireError } {
+    encode_gv_value_depth(mut out, val, endian, 0u64, DepthState.zero())?
+}
+
+/// Encode a dynamic `Value` into a newly allocated `Vec<u8>` in GVariant format.
+pub fn encode_gvariant_value(val: Value, endian: Endian) -> Vec<u8> fails { WireError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_gv_value_depth(mut out, val, endian, 0u64, DepthState.zero())?
+    out.into_vec()
+}
