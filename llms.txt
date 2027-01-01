@@ -24,3 +24,6 @@
 - `gvariant.blood` (1038 LOC, 23 pub fn, 2 pub types)
 - `signature.blood` (751 LOC, 19 pub fn, 28 pub types)
 - `value.blood` (123 LOC, 0 pub fn, 2 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
