@@ -1,0 +1,26 @@
+# zvariant-dbus (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc D-Bus v0.27 (LE/BE) & GLib GVariant binary wire codec, strict type signature & alignment engine, ObjectPath/BusName validators & message envelopes
+
+- Version: v0.1.0
+- Package name: zvariant_dbus
+- Install: `blood pkg add github:Blood-Libs/zvariant-dbus@v0.1.0 --name zvariant_dbus`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/zvariant-dbus
+- Docs: https://blood-libs.github.io/zvariant-dbus/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.171 ms vs Rust 0.799 ms (4.67x Rust/Blood)
+- WASM32: Blood 0.225 ms vs Rust 1.236 ms
+- Native ELF: Blood 176.6 KiB vs Rust 658.2 KiB (-73%)
+- Peak RSS: Blood 1880 KiB vs Rust 2528 KiB (-26%)
+
+## Modules (5 source files, 4639 LOC, 51 pub fn)
+- `dbus.blood` (1230 LOC, 7 pub fn, 24 pub types)
+- `error.blood` (170 LOC, 2 pub fn, 6 pub types)
+- `gvariant.blood` (1038 LOC, 23 pub fn, 2 pub types)
+- `signature.blood` (751 LOC, 19 pub fn, 28 pub types)
+- `value.blood` (123 LOC, 0 pub fn, 2 pub types)
